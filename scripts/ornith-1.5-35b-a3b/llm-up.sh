@@ -67,7 +67,7 @@ set -Eeuo pipefail
 fail() { echo "ERROR: $*" >&2; exit 1; }
 warn() { echo "WARN:  $*" >&2; }
 
-MODEL="${LLM_MODEL:-/home/themachinist/models/ornith1.5/Ornith-1.5-35B-A3B-IQ4_XS.gguf}"
+MODEL="${LLM_MODEL:-$HOME/models/ornith1.5/Ornith-1.5-35B-A3B-IQ4_XS.gguf}"
 SERVER="${LLM_SERVER:-$HOME/llama.cpp/build/bin/llama-server}"
 HOST="${LLM_HOST:-127.0.0.1}"
 PORT="${LLM_PORT:-8080}"

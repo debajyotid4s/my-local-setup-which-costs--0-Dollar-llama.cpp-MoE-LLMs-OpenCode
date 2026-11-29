@@ -7,27 +7,14 @@
 # Build (pick your GPU arch):
 #   docker build --build-arg CMAKE_CUDA_ARCHITECTURES=70 -t local-llm-opencode:latest .
 #
-# Run (requires NVIDIA Container Toolkit). Qwen3.6-35B-A3B is the default CMD:
-#   docker run -d --name llm-server --gpus all -p 127.0.0.1:8080:8080 \
-#     -v ~/models/qwen3.6:/models/qwen3.6:ro \
-#     local-llm-opencode:latest
-#
-# Ornith-1.5-35B-A3B (IQ4_XS, 256K, non-thinking mode, matches llm-up.sh with LLM_THINKING=0):
-#   --no-context-shift: required; deferred-compaction depends on the server erroring at the
-#     context limit rather than silently truncating history.
-#   --temp 0.7 --top-p 0.8: Qwen3 model card recommendation for non-thinking mode
-#     (--reasoning off). Thinking mode would use 0.6/0.95 instead.
-#
+# Run (requires NVIDIA Container Toolkit). Ornith-1.5-35B-A3B is the default CMD:
 #   docker run -d --name llm-server --gpus all -p 127.0.0.1:8080:8080 \
 #     -v ~/models/ornith1.5:/models/ornith1.5:ro \
-#     local-llm-opencode:latest \
-#     -m /models/ornith1.5/Ornith-1.5-35B-A3B-IQ4_XS.gguf \
-#     --alias ornith-1.5-35b-a3b-iq4-xs -ngl auto --n-cpu-moe 18 --fit off \
-#     -c 262144 -np 1 -fa on -ctk q8_0 -ctv q8_0 -b 2048 -ub 512 --jinja \
-#     --reasoning off --chat-template-kwargs '{"enable_thinking":false}' \
-#     --no-context-shift \
-#     --temp 0.7 --top-p 0.8 --top-k 20 --min-p 0.0 \
-#     --host 127.0.0.1 --port 8080
+#     local-llm-opencode:latest
+#
+# Thinking is on by default (same as scripts/ornith-1.5-35b-a3b/llm-up.sh). For
+# non-thinking, append: --reasoning off --chat-template-kwargs '{"enable_thinking":false}'
+# and the non-thinking sampling values (--temp 0.7 --top-p 0.8).
 #
 # The model is mounted from the host so the image stays small.
 # Download it first: scripts/03-download-model.sh
@@ -39,7 +26,7 @@
 ARG BASE=nvidia/cuda:12.9.0-devel-ubuntu24.04
 ARG RUNTIME=nvidia/cuda:12.9.0-runtime-ubuntu24.04
 # Current llama.cpp release tag. Keep this at or above commit 77e2db8 for
-# Ornith-1.5 (SM70 FA for Dk=256) and 70de1e28 for --reasoning-budget.
+# Ornith-1.5 (SM70 FA for Dk=256).
 ARG LLAMA_REF=b12375
 ARG CMAKE_CUDA_ARCHITECTURES=70
 
@@ -76,10 +63,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 COPY --from=build /usr/local/bin/llama-server /usr/local/bin/llama-server
 
-# Model directories (mounted from host at runtime)
-# Qwen3.6-35B-A3B: ~/models/qwen3.6/
+# Model directory (mounted from host at runtime)
 # Ornith-1.5-35B-A3B: ~/models/ornith1.5/
-RUN mkdir -p /models/qwen3.6 /models/ornith1.5
+RUN mkdir -p /models/ornith1.5
 
 # Prompt cache directory (mounted from host for warm-start persistence)
 RUN mkdir -p /llama-cache
@@ -89,14 +75,10 @@ EXPOSE 8080
 
 ENTRYPOINT ["/usr/local/bin/llama-server"]
 
-# Default: Qwen3.6-35B-A3B (UD-IQ4_XS) at 256K, matched to
-# scripts/qwen3.6-35b-a3b/llm-up.sh. Append flags after the image name to
-# override anything; see the header for the Ornith-1.5 command.
+# Default: Ornith-1.5-35B-A3B (IQ4_XS) at 256K, matched to
+# scripts/ornith-1.5-35b-a3b/llm-up.sh. Append flags after the image name to
+# override anything. Host thread defaults are used instead of LLM_THREADS.
 # Warm-start flags: --timeout 0 disables idle KV cache eviction.
 # For prompt-cache persistence, mount /llama-cache and add:
-#   --prompt-cache /llama-cache/qwen3.6-35b-a3b-kvcache.bin --prompt-cache-all
-# --no-context-shift: required for deferred-compaction (server must error at the
-#   context limit, not silently truncate). Applies to both models equally.
-# Sampling (0.6/0.95/20/0.0): Qwen3 model card recommendation for thinking mode;
-#   --reasoning-budget implies thinking is active.
-CMD ["-m", "/models/qwen3.6/Qwen3.6-35B-A3B-UD-IQ4_XS.gguf", "--alias", "qwen3.6-35b-a3b", "-ngl", "99", "--n-cpu-moe", "18", "-fit", "off", "-c", "262144", "-np", "1", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0", "-b", "2048", "-ub", "512", "--jinja", "--chat-template-kwargs", "{\"preserve_thinking\": true}", "--timeout", "0", "--no-context-shift", "--temp", "0.6", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--presence-penalty", "0.5", "--reasoning-budget", "4096", "--reasoning-budget-message", "Reasoning budget reached. Stop analysing; run one concrete command or test for your leading hypothesis, then continue.", "--host", "127.0.0.1", "--port", "8080"]
+#   --prompt-cache /llama-cache/ornith-1.5-35b-a3b-kvcache.bin --prompt-cache-all
+CMD ["-m", "/models/ornith1.5/Ornith-1.5-35B-A3B-IQ4_XS.gguf", "--alias", "ornith-1.5-35b-a3b-iq4-xs", "-ngl", "auto", "--n-cpu-moe", "18", "-fit", "off", "-c", "262144", "-np", "1", "-fa", "on", "-ctk", "q8_0", "-ctv", "q8_0", "-b", "2048", "-ub", "512", "--moe-cache-mib", "1024", "--cache-ram", "1536", "--jinja", "--reasoning", "on", "--no-context-shift", "--timeout", "0", "--temp", "0.6", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--host", "127.0.0.1", "--port", "8080"]

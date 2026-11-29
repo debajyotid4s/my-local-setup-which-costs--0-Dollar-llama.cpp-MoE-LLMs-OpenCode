@@ -12,10 +12,11 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 T="$ROOT/config/project-templates"
 PROJECT="${1:-}"
 
-if [[ -z "$PROJECT" || ! -d "$PROJECT" ]]; then
+if [[ -z "$PROJECT" ]]; then
   echo "Usage: $0 /path/to/project" >&2
   exit 1
 fi
+mkdir -p "$PROJECT"
 PROJECT="$(cd "$PROJECT" && pwd)"
 
 mkdir -p "$PROJECT/.agent"
@@ -48,6 +49,37 @@ if [[ -f "$PROJECT/AGENTS.md" ]]; then
 else
   cp "$T/AGENTS.project.md" "$PROJECT/AGENTS.md"
   echo "created AGENTS.md skeleton (fill it in, or run /init in OpenCode to improve it)"
+fi
+
+# Read-only reviewer agent. Create once; never overwrite a project's own edits.
+mkdir -p "$PROJECT/.opencode/agents"
+if [[ -f "$PROJECT/.opencode/agents/reviewer.md" ]]; then
+  echo "kept existing reviewer agent"
+else
+  cat > "$PROJECT/.opencode/agents/reviewer.md" <<'EOF'
+---
+description: Read-only reviewer for changed files, tests, and edge cases
+mode: subagent
+permissions:
+  - action: edit
+    resource: "*"
+    effect: deny
+  - action: shell
+    resource: "*"
+    effect: deny
+---
+
+You are a code reviewer with read-only access.
+
+1. Read the files changed in this task (use the diff or list from the main agent).
+2. Check for logic errors, unhandled edge cases, missing error handling.
+3. Check that tests exist for the changed behaviour.
+4. Check that the change is consistent with the existing architecture.
+5. Report findings clearly: what is wrong, where, and why it matters.
+
+Do not edit files. Do not run commands. Do not approve work that has untested failure paths.
+EOF
+  echo "created .opencode/agents/reviewer.md"
 fi
 
 # Keep the agent's memory files out of git without touching tracked files (local-only exclude).

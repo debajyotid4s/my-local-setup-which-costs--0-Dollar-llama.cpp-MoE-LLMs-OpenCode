@@ -1,0 +1,6 @@
+*.test.ts
+.playwright-mcp/
+.agent/
+*.log
+__pycache__/
+.DS_Store

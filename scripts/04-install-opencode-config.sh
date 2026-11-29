@@ -4,7 +4,7 @@
 #   opencode.json                   provider (llama.cpp), compaction, agent sampling
 #   AGENTS.md                       global working rules for the local model
 #   commands/handoff.md             the /handoff command
-#   plugins/better-compaction.ts    custom compaction prompt (experimental hook)
+#   plugins/deferred-compaction/    V2 safe-point compaction controller
 # Existing files that differ are backed up as <file>.bak.<timestamp>.
 set -Eeuo pipefail
 
@@ -36,6 +36,10 @@ install_file "$ROOT/config/commands/handoff.md"            "$CFG/commands/handof
 install_file "$ROOT/config/plugins/deferred-compaction/index.ts" "$CFG/plugins/deferred-compaction/index.ts"
 install_file "$ROOT/config/plugins/deferred-compaction/plugin.ts" "$CFG/plugins/deferred-compaction/plugin.ts"
 install_file "$ROOT/config/plugins/deferred-compaction/state.ts" "$CFG/plugins/deferred-compaction/state.ts"
+install_file "$ROOT/config/plugins/adaptive-reasoning/index.ts" "$CFG/plugins/adaptive-reasoning/index.ts"
+install_file "$ROOT/config/plugins/adaptive-reasoning/adaptive-reasoning.ts" "$CFG/plugins/adaptive-reasoning/adaptive-reasoning.ts"
+install_file "$ROOT/config/plugins/adaptive-reasoning/reasoning-policy.ts" "$CFG/plugins/adaptive-reasoning/reasoning-policy.ts"
+install_file "$ROOT/config/plugins/adaptive-reasoning/reasoning-loop-guard.ts" "$CFG/plugins/adaptive-reasoning/reasoning-loop-guard.ts"
 
 # The V1 plugin used the old @opencode-ai/plugin API and cannot load in V2.
 # Keep it as a backup instead of leaving a broken file in the plugin directory.
@@ -45,13 +49,20 @@ if [[ -f "$CFG/plugins/better-compaction.ts" ]]; then
 fi
 
 # V2 plugins import from @opencode/plugin, not @opencode-ai/plugin.
-if [[ ! -d "$CFG/node_modules/@opencode/plugin" ]]; then
+# Keep the SDK on the same minor as the installed CLI (opencode --version).
+PLUGIN_VERSION="2.4.2"
+INSTALLED_VERSION=""
+if [[ -f "$CFG/node_modules/@opencode/plugin/package.json" ]]; then
+  INSTALLED_VERSION="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["version"])' \
+    "$CFG/node_modules/@opencode/plugin/package.json" 2>/dev/null || true)"
+fi
+if [[ "$INSTALLED_VERSION" != "$PLUGIN_VERSION" ]]; then
   if command -v npm >/dev/null 2>&1; then
-    echo "Installing @opencode/plugin into $CFG ..."
-    ( cd "$CFG" && npm install --no-fund --no-audit --save @opencode/plugin@2.3.0 )
+    echo "Installing @opencode/plugin@$PLUGIN_VERSION into $CFG ..."
+    ( cd "$CFG" && npm install --no-fund --no-audit --save "@opencode/plugin@$PLUGIN_VERSION" )
   else
-    echo "WARN: @opencode/plugin is missing and npm is unavailable." >&2
-    echo "      Install it manually: cd $CFG && npm install @opencode/plugin@2.3.0" >&2
+    echo "WARN: @opencode/plugin is missing or outdated and npm is unavailable." >&2
+    echo "      Install it manually: cd $CFG && npm install @opencode/plugin@$PLUGIN_VERSION" >&2
   fi
 fi
 

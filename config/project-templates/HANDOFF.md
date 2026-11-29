@@ -1,16 +1,13 @@
-# HANDOFF
-<!-- Auto-loaded on every request. Max 60 lines. Rewrite, never append. Update only via /handoff. -->
+# Handoff — <Project name> · <date>
 
-## Goal
-(none yet)
+## Current task
+<What was being worked on.>
 
-## Status
-(not started)
+## State
+<What is done, what is pending, what is blocked.>
 
-## Decisions and why
+## Key decisions this session
+<Decisions made, with brief rationale.>
 
-## Open problems (verbatim errors, path:line)
-
-## Next commands
-
-## Key files
+## Next steps
+<Concrete next actions, in order.>

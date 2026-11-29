@@ -2,7 +2,6 @@
   "$schema": "https://opencode.ai/config.json",
 
   "model": "v100/ornith-1.5-35b-a3b-iq4-xs",
-  "small_model": "opencode/deepseek-v4.1-flash-free",
 
   "instructions": [".agent/HANDOFF.md"],
 
@@ -23,8 +22,30 @@
     { "action": "shell", "resource": "git push*", "effect": "ask" },
     { "action": "shell", "resource": "sudo *", "effect": "ask" },
     { "action": "shell", "resource": "mkfs*", "effect": "deny" },
-    { "action": "shell", "resource": "dd if=*", "effect": "deny" }
+    { "action": "shell", "resource": "dd if=*", "effect": "deny" },
+    { "action": "shell", "resource": "truncate *", "effect": "ask" },
+    { "action": "shell", "resource": "kill *", "effect": "ask" },
+    { "action": "shell", "resource": "docker push*", "effect": "ask" },
+    { "action": "shell", "resource": "kubectl apply*", "effect": "ask" },
+    { "action": "shell", "resource": "ssh *", "effect": "ask" },
+    { "action": "shell", "resource": "*credential*", "effect": "ask" },
+    { "action": "shell", "resource": "*secret*", "effect": "ask" },
+    { "action": "shell", "resource": "env *", "effect": "ask" },
+    { "action": "shell", "resource": "sudo -n /usr/local/bin/opencode-isolated *", "effect": "allow" }
   ],
+
+  "mcp": {
+    "servers": {
+      "context7": {
+        "type": "remote",
+        "url": "https://mcp.context7.com/mcp"
+      },
+      "playwright": {
+        "type": "local",
+        "command": ["npx", "-y", "@playwright/mcp@0.0.86"]
+      }
+    }
+  },
 
   "providers": {
     "v100": {
@@ -40,21 +61,6 @@
       "models": {
         "ornith-1.5-35b-a3b-iq4-xs": {
           "name": "Ornith-1.5 35B-A3B (IQ4_XS, 256K)",
-          "capabilities": {
-            "tools": true,
-            "reasoning": { "supported": true, "toggle": true },
-            "temperature": true,
-            "input": ["text"],
-            "output": ["text"]
-          },
-          "limit": {
-            "context": 262144,
-            "input": 229376,
-            "output": 32768
-          }
-        },
-        "qwen3.6-35b-a3b": {
-          "name": "Qwen3.6 35B-A3B (IQ4_XS, 256K)",
           "capabilities": {
             "tools": true,
             "reasoning": { "supported": true, "toggle": true },

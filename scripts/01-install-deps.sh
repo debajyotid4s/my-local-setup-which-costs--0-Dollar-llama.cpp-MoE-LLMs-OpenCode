@@ -16,9 +16,13 @@ die()  { printf '\033[31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
 command -v apt-get >/dev/null 2>&1 || die "apt-get not found. This script targets Debian/Ubuntu; install the equivalent packages manually."
 
 say "Installing build dependencies"
-sudo apt-get update
+# A broken third-party repository must not abort setup before the packages are
+# installed. Keep the existing package lists and let install report real errors.
+if ! sudo apt-get update; then
+  warn "apt-get update reported errors (often a third-party repo); continuing with existing package lists."
+fi
 sudo apt-get install -y build-essential cmake git curl wget pkg-config \
-  libcurl4-openssl-dev python3 python3-pip pipx pciutils
+  libcurl4-openssl-dev python3 python3-pip pipx pciutils jq
 
 say "Checking the NVIDIA driver and GPU"
 command -v nvidia-smi >/dev/null 2>&1 || die "nvidia-smi not found. Install the NVIDIA driver first."
@@ -37,26 +41,20 @@ CUDA_MAJOR="$("$NVCC" --version | sed -n 's/.*release \([0-9]\+\)\..*/\1/p' | he
 echo "nvcc: $NVCC (CUDA major version: ${CUDA_MAJOR:-unknown})"
 
 # CUDA compatibility: some CUDA 13 distributions dropped Volta (sm_70) support.
-# If your GPU is Volta (V100, TX2, Quadro RTX 4000/5000/6000), use CUDA 12.x.
+# If your GPU is Volta (V100, GV100, Titan V, TX2), use CUDA 12.x.
 # For Turing (sm_75) and newer, CUDA 12.x or 13.x both work.
 CUDA_OK=1
 case "$GPU_NAME" in
-  *V100*|*Quadro*RTX*4000*|*Quadro*RTX*5000*|*Quadro*RTX*6000*|*Tesla*V100*)
-    if [[ "${CUDA_MAJOR:-0}" != "12" ]]; then
-      CUDA_OK=0
-      echo "WARN: $GPU_NAME is Volta (sm_70). CUDA 13 may not support it." >&2
-      echo "      Install CUDA 12.x toolkit, or rebuild llama.cpp with CMAKE_CUDA_ARCHITECTURES=70 and a CUDA 13 build that includes sm_70." >&2
-    fi
+  *V100*|*GV100*|*Titan*V*)
+    # Volta (sm_70): CUDA 13 dropped offline support for this architecture.
+    [[ "${CUDA_MAJOR:-0}" == "12" ]] || die "$GPU_NAME is Volta (sm_70) and needs CUDA 12.x; found CUDA ${CUDA_MAJOR:-unknown}."
     ;;
 esac
 
 if [[ "$CUDA_OK" -eq 1 ]]; then
   case "${CUDA_MAJOR:-0}" in
     12|13) echo "CUDA $CUDA_MAJOR: OK for this GPU." ;;
-    *)
-      CUDA_OK=0
-      echo "WARN: CUDA $CUDA_MAJOR may not be supported. Use CUDA 12.x or 13.x." >&2
-      ;;
+    *) die "CUDA ${CUDA_MAJOR:-unknown} is not supported. Install CUDA 12.x (Volta) or 12.x/13.x." ;;
   esac
 fi
 
@@ -75,7 +73,12 @@ command -v hf >/dev/null 2>&1 || warn "'hf' not on PATH yet. Open a new shell (o
 if [[ "${SKIP_OPENCODE:-0}" != "1" ]]; then
   say "Installing OpenCode"
   if command -v opencode >/dev/null 2>&1; then
-    echo "opencode already installed: $(opencode --version 2>/dev/null || echo 'version unknown')"
+    OPENCODE_VERSION="$(opencode --version 2>/dev/null || true)"
+    OPENCODE_MAJOR="$(printf '%s' "$OPENCODE_VERSION" | sed -E 's/^v?([0-9]+).*/\1/')"
+    if [[ "$OPENCODE_MAJOR" =~ ^[0-9]+$ ]] && (( OPENCODE_MAJOR < 2 )); then
+      die "OpenCode ${OPENCODE_VERSION} is too old; this bundle needs 2.x. Remove it and rerun, or install 2.x from opencode.ai."
+    fi
+    echo "opencode already installed: ${OPENCODE_VERSION:-version unknown}"
   else
     # Official install script from opencode.ai/docs (installs the current release).
     curl -fsSL https://opencode.ai/install | bash

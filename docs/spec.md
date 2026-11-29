@@ -1,0 +1,445 @@
+# Homelab Agentic Coding System — Implementation Specification
+
+Nov 29, 2026 · @themachinist
+
+## Purpose and scope
+
+This document is the complete implementation specification for a professional-grade local agentic coding system on a single NVIDIA GPU workstation. An agent reading this should use it to build the target state from scratch, verify an existing installation, or extend it in phase order.
+
+The system is intentionally narrow: OpenCode orchestrates all tasks, the adaptive reasoning controller decides how much thinking each request gets, and llama.cpp serves Ornith-1.5-35B-A3B as the single inference endpoint. Memory is files. Tools are shell, files, git, and two MCP servers. Nothing else until Phase 4 evaluation proves a gap.
+
+**Implementation rule:** complete Phase 1 through 4 in order. Do not add components outside the stack table until Phase 4 evaluation names a specific need.
+
+## Architecture
+
+&#91;embedded content: system architecture · 5 components, 2 paths from OpenCode\]
+
+All inference flows through the adaptive reasoning controller, which sets the thinking budget before forwarding to llama.cpp. Tool calls are executed directly by OpenCode — shell, files, git without MCP; browser and docs via Context7 and Playwright MCP servers.
+
+## Repository structure
+
+Repo layout after full setup. Files marked `← build` are created during the phase listed.
+
+```
+qwen-v100-opencode/
+├── Dockerfile
+├── README.md
+├── docs/
+│   ├── architecture.md        ← export of this document
+│   ├── decisions.md           ← architecture decision records (create as decisions are made)
+│   └── setup-phases.md        ← phase checklist (track progress here)
+├── config/
+│   ├── opencode.json
+│   ├── AGENTS.global.md       ← global agent instructions, all projects
+│   ├── commands/
+│   │   └── handoff.md
+│   └── plugins/
+│       ├── deferred-compaction/
+│       │   ├── plugin.ts
+│       │   └── README.md
+│       └── adaptive-reasoning/    ← build Phase 2
+│           ├── plugin.ts
+│           └── README.md
+└── scripts/
+    ├── 01-install-deps.sh
+    ├── 02-build-llama-cpp.sh
+    ├── 03-download-model.sh
+    ├── 04-install-opencode-config.sh
+    ├── 05-init-project.sh
+    ├── ornith-1.5-35b-a3b/
+    │   ├── llm-up.sh
+    │   └── llm-stop.sh
+    └── qwen3.6-35b-a3b/
+        ├── llm-up.sh
+        └── llm-stop.sh
+```
+
+Each project initialized by `05-init-project.sh`:
+
+```
+<project>/
+├── AGENTS.md                  ← project context (auto-loaded every session)
+├── .opencode/
+│   └── agents/
+│       └── reviewer.md        ← Reviewer agent definition
+└── .agent/                    ← git-excluded
+    ├── HANDOFF.md             ← persistent cross-session state, max 60 lines
+    └── SCRATCH.md             ← append-only session journal
+```
+
+## Stack
+
+Final decisions. Add nothing outside this table until Phase 4 evaluation names a specific need.
+
+| Component | Status | Purpose |
+| --- | --- | --- |
+| Ornith-1.5-35B-A3B IQ4\_XS | Keep | Primary inference |
+| llama.cpp (b12375+) | Keep | Model serving |
+| OpenCode v2.3+ | Keep | Agent orchestration |
+| deferred-compaction plugin | Keep | Context lifecycle management |
+| adaptive-reasoning plugin | Build — Phase 2 | Difficulty-aware inference control |
+| Git | Use | Recovery and change tracking |
+| Docker | Use | Isolated execution for untrusted code |
+| Context7 MCP | Add — Phase 3 | Current library documentation |
+| Playwright MCP | Add — Phase 3 | Browser automation |
+| Tailscale | Optional | Remote access only if needed |
+| PostgreSQL / Qdrant / Redis | Do not add | No established need |
+| n8n / Kubernetes / Langfuse | Do not add | No established need |
+
+## Adaptive reasoning controller
+
+Classifies each user prompt once, stores the policy for the session, and upgrades it mid-turn when actual work exceeds the prediction. Tool responses are never re-classified.
+
+### Policy definitions
+
+| Policy | Thinking | Budget | Assign when |
+| --- | --- | --- | --- |
+| FAST | Off | `reasoning_effort: none` | Greeting, ack, meta-question about the agent. No plausible tool use. If ambiguous: NORMAL. |
+| NORMAL | On | 8 192 tokens | Default for all real work: code, edits, debugging, explanations. |
+| DEEP | On | 32 768 tokens | Explicit cue ("think through", "reason step by step", "is this correct", "review this"), architecture design, security review, root-cause analysis, or prior turn ended in error or test failure. Not "this looks complex". |
+
+DEEP requires a named positive signal. When in doubt, classify NORMAL. FAST is a semantic exclusion of tool use — if ambiguous in any direction, FAST is wrong.
+
+### Classifier (once per user prompt)
+
+```
+1. Any DEEP signal?
+   User cue:  think through / reason step by step / why is X wrong /
+              is this correct / review this / audit this
+   Task type: architecture design, security review, postmortem, root-cause
+   Context:   previous turn ended in test failure or unresolved error
+   -> DEEP
+
+2. All FAST conditions true?
+   - Greeting, ack, or meta-question about the agent itself
+   - No plausible file, shell, or external tool need
+   - Single short exchange expected
+   -> FAST
+
+3. Otherwise -> NORMAL
+```
+
+### Upgrade gates (at every http.request before forwarding)
+
+Upgrades are one-way and permanent for the session.
+
+**Gate 1 — FAST to NORMAL.** Trigger: `session.policy === 'FAST'` and any message with `role === 'tool'` exists. A correctly classified FAST prompt never produces a tool call; if one appears, the classification was wrong by definition.
+
+**Gate 2 — NORMAL to DEEP.** Trigger: `session.policy === 'NORMAL'` and distinct tool-call/result pairs >= 4. Routine work (read, edit, test) finishes in 2-3 rounds; a turn still looping at round 4 has exceeded normal complexity.
+
+```typescript
+function applyUpgradeGates(messages: Message[], session: Session): void {
+  if (session.policy === 'FAST') {
+    if (messages.some(m => m.role === 'tool')) {
+      session.policy = 'NORMAL';
+      log('policy upgraded FAST->NORMAL: tool call detected');
+    }
+  }
+  if (session.policy === 'NORMAL') {
+    const toolRounds = messages.filter(m => m.role === 'tool').length;
+    if (toolRounds >= TOOL_ROUND_THRESHOLD) {  // default: 4
+      session.policy = 'DEEP';
+      log('policy upgraded NORMAL->DEEP: ' + toolRounds + ' tool rounds');
+    }
+  }
+}
+```
+
+### Request transform
+
+```typescript
+function applyPolicy(req: CompletionRequest, policy: Policy): CompletionRequest {
+  switch (policy) {
+    case 'FAST':   return { ...req, reasoning_effort: 'none' };
+    case 'NORMAL': return { ...req, thinking_budget_tokens: 8_192 };
+    case 'DEEP':   return { ...req, thinking_budget_tokens: 32_768 };
+  }
+}
+```
+
+**API note:** the per-request field is `thinking_budget_tokens`, not `reasoning_budget_tokens`. Do not set `--reasoning-budget` in `llm-up.sh` — the CLI flag overrides the per-request value and disables the controller. Apply via the OpenCode V2 `context` hook so the policy covers the primary request and all tool continuations without re-classifying tool responses.
+
+## Agent roles
+
+Use OpenCode's built-in Build, Plan, and Explore agents without modification. Add one custom agent.
+
+### Built-in roles
+
+| Agent | Purpose |
+| --- | --- |
+| Build | Primary coding and implementation |
+| Plan | Breaks multi-step tasks into an ordered plan |
+| Explore | Reads and maps unfamiliar codebases |
+
+### Reviewer (custom)
+
+Read-only. Catches errors, missing tests, and unhandled edge cases after implementation, before the final report. File location: `.opencode/agents/reviewer.md` per project, created by `05-init-project.sh`.
+
+```markdown
+You are a code reviewer with read-only access.
+
+1. Read the files changed in this task (use the diff or list from the main agent).
+2. Check for logic errors, unhandled edge cases, missing error handling.
+3. Check that tests exist for the changed behaviour.
+4. Check that the change is consistent with the existing architecture.
+5. Report findings clearly: what is wrong, where, and why it matters.
+
+Do not edit files. Do not run commands. Do not approve work that has untested failure paths.
+```
+
+### Execution model
+
+Sequential delegation only. Parallel agents compete for the single model slot.
+
+```
+User request
+  -> Build (primary)
+      -> Plan   (if multi-step)
+      -> Explore (if codebase is unfamiliar)
+      -> Implement
+      -> Test
+      -> Reviewer (if non-trivial)
+  -> Final report
+```
+
+## Memory system
+
+File-based. No vector database.
+
+| File | Scope | Constraint | Purpose |
+| --- | --- | --- | --- |
+| `~/.config/opencode/AGENTS.md` | Global | Under 100 lines | System-wide agent behaviour rules, every session |
+| `<project>/AGENTS.md` | Project | — | What the project does, architecture, test commands; auto-loaded at session start |
+| `<project>/.agent/HANDOFF.md` | Project | Max 60 lines; rewrite, do not append; git-excluded | Persistent cross-session state: decisions, current status, next steps |
+| `<project>/.agent/SCRATCH.md` | Project | Append only; read with `tail -n 40`; git-excluded | Within-session journal: tool results, findings, milestones |
+
+### AGENTS.md project template
+
+```markdown
+# <Project name>
+
+## What this project does
+<One paragraph: what problem it solves, what it produces.>
+
+## Architecture
+<Key components, how they connect, languages and frameworks.>
+
+## How to run
+<Exact commands to start the project.>
+
+## How to test
+<Exact test commands. What a passing run looks like.>
+
+## Current status
+<What is working, what is in progress, what is known to be broken.>
+
+## Decisions
+<Decisions already made that should not be revisited without strong reason.>
+```
+
+### HANDOFF.md template
+
+```markdown
+# Handoff — <Project name>  ·  <date>
+
+## Current task
+<What was being worked on.>
+
+## State
+<What is done, what is pending, what is blocked.>
+
+## Key decisions this session
+<Decisions made, with brief rationale.>
+
+## Next steps
+<Concrete next actions, in order.>
+```
+
+## Tool configuration
+
+### Built-in tools
+
+No configuration needed. Available by default: file read/write, shell, search, git.
+
+### MCP servers
+
+Add in phase order. Each MCP server's tool descriptions consume context budget — install only what is actively used.
+
+| Server | Purpose | Phase |
+| --- | --- | --- |
+| Context7 | Current library documentation | 3 |
+| Playwright | Real browser automation | 3 |
+| GitHub | Autonomous issue/PR management | Only if needed after Phase 4 |
+
+### Permissions
+
+Require explicit approval before executing:
+
+- Destructive shell commands: `rm -rf`, `truncate`, `kill`, `format`, `dd`
+- Deployments: `docker push`, `kubectl apply`, production `ssh`
+- Anything touching credentials, secrets, or environment variables
+
+No approval needed for:
+
+- Read-only shell: `cat`, `ls`, `grep`, `find`, `git status/log/diff`
+- Test execution: `pytest`, `cargo test`, `npm test`, `make test`
+- File reads and writes within the project directory
+- Git: branch creation, staging, commits
+
+### Isolated execution for untrusted code
+
+```bash
+docker run --rm --network none \
+  -v "$(pwd)":/workspace:ro \
+  -w /workspace \
+  <image> <command>
+```
+
+Do not give the agent access to the Docker socket. Do not mount the host filesystem read-write unless the specific task requires it.
+
+## Inference configuration
+
+### Server invariants
+
+- `--no-context-shift`: required. Deferred-compaction depends on the server erroring at the context limit, not silently truncating history. Any build at or above commit 77e2db8 has this flag.
+- `--jinja`: required for the Qwen3/Ornith chat template.
+- `--reasoning on/off`: set by the launcher per `LLM_THINKING`. Do not set `--reasoning-budget` at the CLI — it overrides per-request `thinking_budget_tokens` and disables the adaptive reasoning controller.
+- `--parallel 1`: one slot. Sequential model; do not increase until Phase 4 justifies it.
+- Sampling defaults are mode-dependent (Qwen3 model card):
+  - Thinking on: `temp=0.6  top_p=0.95  top_k=20  min_p=0.0`
+  - Thinking off: `temp=0.7  top_p=0.8   top_k=20  min_p=0.0`
+
+### Health check (run before each OpenCode session)
+
+```bash
+# Server healthy
+curl -sf http://127.0.0.1:8080/health | jq .status      # expect "ok"
+
+# Model identity and context size
+curl -sf http://127.0.0.1:8080/v1/models | jq '.data[0].id'
+opencode api get /api/model/default | jq .context
+```
+
+`opencode.json` `limit.context` must be <= `LLM_CTX` on the server. Verify after any change to either value.
+
+### Resource monitoring during long sessions
+
+```bash
+# VRAM (run in a separate terminal)
+nvidia-smi --query-gpu=memory.used,memory.free --format=csv -l 5
+
+# Server log: tool calls, timing, context fill level
+tail -f ~/llm-server.log
+```
+
+## Completion protocol
+
+This is the exact content of `config/AGENTS.global.md`, deployed to `~/.config/opencode/AGENTS.md`. It applies to every session on every project. Project-level `AGENTS.md` adds project-specific context on top.
+
+```markdown
+# Agent behaviour
+
+## Task completion
+
+For every task:
+
+1. Understand the requested outcome before taking any action.
+2. Inspect the existing code, files, or context before changing anything.
+3. For multi-step tasks, write a plan before implementing.
+4. Implement the requested changes.
+5. Run the relevant tests and checks.
+6. Inspect the final diff before reporting completion.
+7. Fix failures where possible; report them honestly where not.
+8. Report: what was done, what tests passed, what remains open.
+
+Never claim a test passed without observing its output.
+Never repeat a failing tool call more than twice without changing approach.
+Never silently abandon unfinished work.
+
+## Tool use discipline
+
+- Read before writing. Inspect the file or function before editing it.
+- One change at a time. Make the smallest change that moves toward the goal.
+- After each edit, verify: run tests, grep for the changed symbol, read the diff.
+- If the same approach fails twice, stop and reassess. Do not retry identically.
+- Do not invent file names, function signatures, flags, or API fields. Inspect the source.
+
+## Memory
+
+- Append milestones and key findings to .agent/SCRATCH.md during the session.
+- Before ending a session, update .agent/HANDOFF.md with current state and next steps.
+- Keep HANDOFF.md under 60 lines. Rewrite it; do not append indefinitely.
+- Do not edit HANDOFF.md mid-session while the prompt cache is active.
+
+## Context and compaction
+
+- Compaction runs automatically at 75% context with no tool in flight.
+- Do not run /compact manually unless a session is near the limit and idle.
+- Use /handoff + /new only for a deliberate session reset, not routine compaction.
+```
+
+## Implementation phases
+
+### Phase 1 — Stable foundation
+
+Acceptance: server starts cleanly, tool calling works end-to-end, git-based recovery is verified.
+
+- [ ] `llm-up.sh` starts without errors; `curl http://127.0.0.1:8080/health` returns `{"status":"ok"}`
+- [ ] VRAM usage consistent with model load (expect 10–14 GB on V100 16 GB)
+- [ ] `opencode api get /api/model/default` returns correct model and context size
+- [ ] Tool call round-trip verified: ask the agent to read a file and report its line count
+- [ ] Git workflow: agent creates a branch, edits a file, commits
+- [ ] Deferred-compaction plugin appears in server log on session start
+- [ ] `llm-stop.sh` shuts down cleanly with no orphaned processes
+
+### Phase 2 — Agent intelligence
+
+Acceptance: reasoning mode switches correctly per policy; upgrade gates fire on the right triggers; Reviewer produces useful output.
+
+- [ ] `config/plugins/adaptive-reasoning/plugin.ts` created and loaded by OpenCode
+- [ ] FAST prompt: no reasoning tokens in response (verify via server log or response metadata)
+- [ ] NORMAL prompt: `thinking_budget_tokens: 8192` in outgoing request (verify via plugin log)
+- [ ] DEEP prompt: `thinking_budget_tokens: 32768` in outgoing request
+- [ ] Gate 1: greeting classified FAST, tool call triggered mid-turn, policy upgrades to NORMAL
+- [ ] Gate 2: task with >= 4 tool rounds, policy upgrades to DEEP
+- [ ] Reviewer reads changed files and produces findings without editing or running commands
+- [ ] `05-init-project.sh` creates `.agent/` structure, `AGENTS.md`, and `.opencode/agents/reviewer.md`
+- [ ] `config/AGENTS.global.md` updated with completion protocol from Section 10
+
+### Phase 3 — Real-world capabilities
+
+Acceptance: documentation retrieval and browser automation work in a live task; isolated execution is verified.
+
+- [ ] Context7 MCP configured; agent retrieves current docs for a library in an active project
+- [ ] Playwright MCP configured; agent navigates to a URL and reads page content
+- [ ] Docker isolated execution: agent runs untrusted code inside a `--network none` container
+- [ ] Tailscale set up and tested if remote access is required
+
+### Phase 4 — Evaluation
+
+Acceptance: performance measured against concrete tasks; tuning decisions logged in `docs/decisions.md`.
+
+- [ ] Greeting answered in < 3 s, no reasoning tokens spent
+- [ ] Single-file edit: implemented, tested, committed in < 2 min
+- [ ] Multi-file refactor: completed without manual intervention
+- [ ] Debugging task (>= 4 tool rounds): Gate 2 fires, task resolves correctly
+- [ ] Long session (> 100K tokens): compaction fires at 75%, session continues without `/new`
+- [ ] Repeated identical failing tool call stops at 2 attempts
+- [ ] VRAM and RAM steady-state usage recorded; `LLM_NCMOE` and cache settings adjusted if needed
+- [ ] All findings logged in `docs/decisions.md`
+
+### Performance targets
+
+Record actual results after Phase 4.
+
+| Capability | Target behaviour |
+| --- | --- |
+| Simple questions | Direct answer, no reasoning, < 3 s first token |
+| Single-file edits | Inspect, edit, test, report in < 2 min |
+| Multi-file refactor | Complete without manual intervention |
+| Debugging | Investigate, test hypothesis, verify fix |
+| Architecture tasks | Plan first, implement in steps, checkpoint progress |
+| Browser tasks | Navigate, extract, act on real pages |
+| Long sessions | Compact without losing essential state |
+| Repeated failures | Stop after 2 identical attempts, reassess, report |
+| Risky operations | Ask for approval before destructive or sensitive commands |

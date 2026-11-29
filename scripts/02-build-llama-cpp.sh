@@ -2,14 +2,14 @@
 # 02-build-llama-cpp.sh
 # Builds llama.cpp from source for your NVIDIA GPU.
 #
-# Set your GPU's compute capability before running:
+# The GPU compute capability is detected from nvidia-smi; override it when needed:
 #   RTX 20xx=75, RTX 30xx=86, RTX 40xx=89, V100=70, GTX 10xx=61
 #   CMAKE_CUDA_ARCHITECTURES=86 ./scripts/02-build-llama-cpp.sh
 #
 # Optional environment variables:
 #   LLAMA_DIR   where to clone/build   (default: $HOME/llama.cpp)
 #   LLAMA_REF   tag or commit to pin   (default: current default branch)
-#   CMAKE_CUDA_ARCHITECTURES  GPU arch (default: 70 for V100)
+#   CMAKE_CUDA_ARCHITECTURES  GPU arch (default: detected, else 70)
 set -Eeuo pipefail
 
 say()  { printf '\n\033[1m==> %s\033[0m\n' "$*"; }
@@ -18,15 +18,25 @@ die()  { printf '\033[31mERROR: %s\033[0m\n' "$*" >&2; exit 1; }
 
 LLAMA_DIR="${LLAMA_DIR:-$HOME/llama.cpp}"
 LLAMA_REF="${LLAMA_REF:-}"
-ARCH="${CMAKE_CUDA_ARCHITECTURES:-70}"
+if [[ -n "${CMAKE_CUDA_ARCHITECTURES:-}" ]]; then
+  ARCH="$CMAKE_CUDA_ARCHITECTURES"
+else
+  DETECTED_ARCH="$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n1 | tr -d '. ')"
+  ARCH="${DETECTED_ARCH:-70}"
+  [[ -n "$DETECTED_ARCH" ]] || warn "Could not detect compute capability; defaulting to 70 (V100). Set CMAKE_CUDA_ARCHITECTURES to override."
+fi
 
 NVCC="$(command -v nvcc || true)"
 if [[ -z "$NVCC" && -x /usr/local/cuda/bin/nvcc ]]; then
   NVCC=/usr/local/cuda/bin/nvcc
 fi
-[[ -n "$NVCC" ]] || die "nvcc not found. Install CUDA toolkit 12.x first (README.md, step 1)."
+[[ -n "$NVCC" ]] || die "nvcc not found. Install a CUDA toolkit and add its bin directory to PATH."
 CUDA_MAJOR="$("$NVCC" --version | sed -n 's/.*release \([0-9]\+\)\..*/\1/p' | head -n1)"
-[[ "${CUDA_MAJOR:-0}" == "12" ]] || die "CUDA major version is '${CUDA_MAJOR:-unknown}'. You need CUDA 12.x."
+[[ "${CUDA_MAJOR:-0}" =~ ^[0-9]+$ ]] || die "Could not read the CUDA version from nvcc."
+(( CUDA_MAJOR >= 12 )) || die "CUDA ${CUDA_MAJOR} found; CUDA 12 or newer is required."
+if [[ "$ARCH" == "70" && "$CUDA_MAJOR" != "12" ]]; then
+  die "Volta (sm_70) needs CUDA 12.x; CUDA ${CUDA_MAJOR} is installed. Install CUDA 12.x, or set CMAKE_CUDA_ARCHITECTURES for a newer GPU."
+fi
 export CUDACXX="$NVCC"
 
 say "Fetching llama.cpp into $LLAMA_DIR"

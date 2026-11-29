@@ -1,23 +1,19 @@
-# Project guide for the agent
-<!-- Fill this in once per project (or run /init in OpenCode to improve it). Commit it to git. -->
+# <Project name>
 
-## Stack
-- Language / framework / versions:
+## What this project does
+<One paragraph: what problem it solves, what it produces.>
 
-## Run and test commands
-- Install:
-- Run:
-- Narrowest test (single file or test name):
-- Full test suite:
-- Lint / typecheck:
+## Architecture
+<Key components, how they connect, languages and frameworks.>
 
-## Architecture map
-- Entry points:
-- Where the main logic lives:
-- Notable modules and what they own:
+## How to run
+<Exact commands to start the project.>
 
-## Conventions
-- Code style, naming, error handling:
+## How to test
+<Exact test commands. What a passing run looks like.>
 
-## Gotchas
-- Setup quirks, flaky tests, things that look wrong but are intentional:
+## Current status
+<What is working, what is in progress, what is known to be broken.>
+
+## Decisions
+<Decisions already made that should not be revisited without strong reason.>
