@@ -20,6 +20,8 @@
 //   ADAPTIVE_REASONING_TOOL_REPEAT    identical consecutive calls to report (default: 3)
 //   ADAPTIVE_REASONING_TOOL_ROUNDS    NORMAL -> DEEP tool rounds (default: 4)
 //   ADAPTIVE_REASONING_DISABLE=1      load the plugin but register nothing
+//   ADAPTIVE_REASONING_MAX_REQUEST_BYTES  reject primary requests above this size
+//                                     (default: 4194304, 4 MiB)
 //   ADAPTIVE_REASONING_LOG            decision log path (default:
 //                                     ~/.local/share/opencode/adaptive-reasoning.log)
 import { appendFileSync, mkdirSync } from "node:fs"
@@ -170,6 +172,7 @@ export const definition = {
     const defaultMode = parseMode(process.env.ADAPTIVE_REASONING_DEFAULT_MODE)
     const toolRepeat = positiveInt(process.env.ADAPTIVE_REASONING_TOOL_REPEAT, 3)
     const toolRounds = positiveInt(process.env.ADAPTIVE_REASONING_TOOL_ROUNDS, 4)
+    const maxRequestBytes = positiveInt(process.env.ADAPTIVE_REASONING_MAX_REQUEST_BYTES, 4 * 1024 * 1024)
     const manages = (id: string) => providerID === "*" || id === providerID
     const scope = providerID === "*" ? undefined : { providerID }
 
@@ -217,11 +220,33 @@ export const definition = {
         if (event.kind !== "primary" || !manages(event.model.providerID)) return
         if (!new URL(event.request.url).pathname.endsWith("/chat/completions")) return
 
-        let body: Record<string, unknown>
+        let raw: string
         try {
-          body = JSON.parse(await event.request.clone().text()) as Record<string, unknown>
+          raw = await event.request.clone().text()
         } catch {
           log(`could not read request body for ${event.sessionID}`)
+          return
+        }
+
+        // OpenCode's token estimate can miss @-file attachments, which arrive as
+        // raw text (a 9 MB JSONL file becomes ~2.5M tokens). Reject before the
+        // request reaches llama.cpp instead of letting it exceed the context.
+        if (raw.length > maxRequestBytes) {
+          const mib = (raw.length / 1048576).toFixed(1)
+          const limit = (maxRequestBytes / 1048576).toFixed(1)
+          log(`rejected oversized request for ${event.sessionID}: ${raw.length} bytes (limit ${maxRequestBytes})`)
+          throw new Error(
+            `Request is ${mib} MiB, above the ${limit} MiB guard for this 256K model. ` +
+              `Do not @-attach datasets, notebooks, or large logs; sample them with head/jq/python ` +
+              `and resend only the needed slice.`,
+          )
+        }
+
+        let body: Record<string, unknown>
+        try {
+          body = JSON.parse(raw) as Record<string, unknown>
+        } catch {
+          log(`could not parse request body for ${event.sessionID}`)
           return
         }
 

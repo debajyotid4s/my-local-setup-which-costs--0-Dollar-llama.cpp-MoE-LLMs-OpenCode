@@ -64,6 +64,7 @@ is fixed by narrowing a classifier signal, not by downgrading mid-turn.
 | `ADAPTIVE_REASONING_TOOL_REPEAT` | `3` | identical consecutive tool calls before logging |
 | `ADAPTIVE_REASONING_TOOL_ROUNDS` | `4` | tool rounds before NORMAL → DEEP |
 | `ADAPTIVE_REASONING_DISABLE` | unset | `1` loads the plugin but registers nothing |
+| `ADAPTIVE_REASONING_MAX_REQUEST_BYTES` | `4194304` | reject primary requests above this size (4 MiB) |
 | `ADAPTIVE_REASONING_LOG` | `~/.local/share/opencode/adaptive-reasoning.log` | decision log |
 
 ## Files
