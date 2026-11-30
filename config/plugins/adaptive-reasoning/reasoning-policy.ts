@@ -84,6 +84,7 @@ export const POLICIES: Record<ReasoningMode, ReasoningPolicy> = {
     reasoningControl: true,
     guard: DEEP_GUARD,
     reason: "explicit reasoning cue or prior turn failure",
+    // DEEP may use the full 32K output cap.
     budgetTokens: 32768,
   },
 }

@@ -24,6 +24,8 @@ Never silently abandon unfinished work.
 - After each edit, verify: run tests, grep for the changed symbol, read the diff.
 - If the same approach fails twice, stop and reassess. Do not retry identically.
 - Do not invent file names, function signatures, flags, or API fields. Inspect the source.
+- Never @-attach or paste files larger than ~50 KB (notebooks, datasets, logs, dumps). Sample them
+  with head/jq/python and read only the slice the task needs; a 388 KB notebook is ~100k tokens.
 
 ## Memory
 
@@ -37,3 +39,5 @@ Never silently abandon unfinished work.
 - Compaction runs automatically at 75% context with no tool in flight.
 - Do not run /compact manually unless a session is near the limit and idle.
 - Use /handoff + /new only for a deliberate session reset, not routine compaction.
+- A cold prompt above ~30K tokens costs minutes on this GPU. If a session already holds a huge
+  attachment, start a new session with only the needed text instead of resuming it.

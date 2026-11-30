@@ -315,12 +315,16 @@ Do not give the agent access to the Docker socket. Do not mount the host filesys
 # Server healthy
 curl -sf http://127.0.0.1:8080/health | jq .status      # expect "ok"
 
-# Model identity and context size
+# Model identity and live context size
 curl -sf http://127.0.0.1:8080/v1/models | jq '.data[0].id'
-opencode api get /api/model/default | jq .context
+curl -sf http://127.0.0.1:8080/slots | jq '.[0].n_ctx'
 ```
 
-`opencode.json` `limit.context` must be <= `LLM_CTX` on the server. Verify after any change to either value.
+`opencode.json` `limit.context` must be <= `LLM_CTX` on the server. The default operating point is
+`LLM_CTX=262144` with `limit.context/input/output = 262144/229376/32768` and deferred compaction at
+196,608. Keep the three tied together; the prompt state costs ~13 KiB/token, so states above
+`LLM_CACHE_RAM` (~123K tokens at the 1.5 GiB default) are skipped and re-prefill on a slot switch.
+Use `LLM_CTX=65536` when cache reuse matters more than window size.
 
 ### Resource monitoring during long sessions
 

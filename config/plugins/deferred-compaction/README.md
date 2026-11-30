@@ -17,6 +17,8 @@ The controller manages the local `v100` provider only. `compaction.auto` is glob
 providers are left alone: their cached-token accounting differs (`input` already includes
 `cache.read`), and the 262K fallback limit belongs to llama.cpp. Set
 `DEFERRED_COMPACTION_PROVIDER=*` only when every provider reports usage like llama.cpp.
+The model's `limit.context` from `opencode.json` is authoritative; the 262,144 fallback is used
+only when that lookup fails, so keep the two aligned.
 
 The server does not always emit `session.idle` for API-created sessions, so a finished
 `session.execution.succeeded|failed|interrupted` also marks the session safe. Context is

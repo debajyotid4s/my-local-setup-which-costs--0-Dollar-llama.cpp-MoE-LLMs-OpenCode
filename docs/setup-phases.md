@@ -6,8 +6,9 @@ until Phase 4 names a need.
 ## Phase 1 — Stable foundation
 
 - [x] `llm-up.sh` starts; `/health` returns ok (previously verified)
-- [x] VRAM steady state recorded: 15,533 MiB used / 612 MiB free on 16 GB V100 (above the 10–14 GB expectation; `LLM_NCMOE` tuning candidate)
-- [x] `opencode api get /api/model/default` resolves `v100/ornith-1.5-35b-a3b-iq4-xs`
+- [x] VRAM steady state recorded: 15,435 MiB used / 949 MiB free on 16 GB V100 (above the 10–14 GB expectation; `LLM_NCMOE` tuning candidate)
+- [x] `v100/ornith-1.5-35b-a3b-iq4-xs` resolves in OpenCode; live context checked via `/slots`
+- [x] 256K profile verified: `slots[0].n_ctx=262144`, `limit.context/input/output = 262144/229376/32768`, compaction at 196,608
 - [x] Tool round-trip: read four plugin files plus `AGENTS.md`, reported line counts
 - [x] Git workflow: branch `agent-test`, edit `note.txt`, commit `e1bdf08`
 - [x] deferred-compaction loads in server log

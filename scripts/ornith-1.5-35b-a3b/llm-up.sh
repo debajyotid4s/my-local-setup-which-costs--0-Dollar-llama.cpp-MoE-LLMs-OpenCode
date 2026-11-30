@@ -13,7 +13,7 @@
 #   check the startup log and both RAM/VRAM. For CUDA OOM, first try reducing
 #   MOE_CACHE_MIB (1024 -> 512) or raise NCMOE to 19/20 if host RAM has room.
 #   Lower NCMOE to 16/17 only if host RAM is pressured AND VRAM can absorb it.
-# - The full 256K Q8_0 KV cache for the 10 full-attention layers is roughly 2.66 GiB,
+# - The full 256K Q8_0 KV cache for the 10 full-attention layers is roughly 2.7 GiB,
 #   excluding runtime buffers. Linear-attention recurrent state is additional
 #   but comparatively small. Batch buffers, MoE cache and mmproj also use VRAM.
 # - Keep mmap enabled (llama.cpp default). Do NOT use --mlock or a restrictive
@@ -38,7 +38,7 @@
 #   LLM_NCMOE=19 ./llm-up.sh
 #   LLM_NCMOE=20 LLM_MOE_CACHE_MIB=512 ./llm-up.sh  # reduce VRAM on OOM
 #   LLM_NCMOE=16 ./llm-up.sh                       # only if RAM is tight and VRAM fits
-#   LLM_CTX=65536 ./llm-up.sh
+#   LLM_CTX=65536 ./llm-up.sh    # smaller window; fits the prompt cache
 #   LLM_MOE_CACHE_MIB=0 ./llm-up.sh
 #   LLM_USE_MTP=1 ./llm-up.sh     # optional; consumes extra runtime/VRAM
 #   LLM_MMPROJ=/path/to/mmproj-Ornith-1.5-35B-A3B-f16.gguf ./llm-up.sh
@@ -147,6 +147,14 @@ for name in CTX_CHECKPOINTS CHECKPOINT_EVERY; do
 done
 if [[ -n "$CTX_CHECKPOINTS" ]] && (( CTX_CHECKPOINTS * 64 + CACHE_RAM > 4096 )); then
   warn "LLM_CTX_CHECKPOINTS=$CTX_CHECKPOINTS needs roughly $(( CTX_CHECKPOINTS * 64 )) MiB of host RAM (about 64 MiB each) on top of --cache-ram $CACHE_RAM MiB. On a 16 GB host that also holds CPU-resident experts, this risks paging."
+fi
+
+# A full prompt state on this model costs roughly 13 KiB per token (measured: 2115 MiB for
+# 173k tokens). If it exceeds --cache-ram, llama.cpp logs "prompt state size ... exceeds
+# cache size limit, skipping" and long sessions re-prefill from zero after any slot switch.
+EST_PROMPT_STATE_MIB=$(( CTX * 13 / 1024 ))
+if (( EST_PROMPT_STATE_MIB > CACHE_RAM )); then
+  warn "Estimated full-window prompt state is ${EST_PROMPT_STATE_MIB} MiB, above LLM_CACHE_RAM=$CACHE_RAM MiB. llama.cpp will skip saving it; long sessions will re-prefill from zero. Lower LLM_CTX or raise LLM_CACHE_RAM."
 fi
 
 # Float validation for sampling parameters. Catches fat-finger errors like
@@ -295,7 +303,7 @@ if [[ -n "$CHECKPOINT_EVERY" ]]; then
 fi
 
 # Optional MTP: the GGUF contains an MTP layer, but leave it off by default to
-# preserve VRAM for the 128K context. Enable only after the base model is stable.
+# preserve VRAM for the context window. Enable only after the base model is stable.
 if [[ "$USE_MTP" == "1" ]]; then
   require_option --spec-type
   require_option --spec-draft-n-max
@@ -330,6 +338,7 @@ else
 fi
 echo "MoE cache:   ${MOE_CACHE_MIB} MiB (if supported)"
 echo "KV/cache:    K=$KV_K V=$KV_V; idle prompt cache capped at ${CACHE_RAM} MiB (if supported)"
+echo "Prompt cache: ~${EST_PROMPT_STATE_MIB} MiB estimated full-window state | cap ${CACHE_RAM} MiB"
 echo "Checkpoints: max ${CTX_CHECKPOINTS:-server default} per slot | every ${CHECKPOINT_EVERY:-server default} tokens (~63 MiB host RAM each)"
 echo "Batches:     batch=$BATCH | ubatch=$UBATCH | GPU-offload min batch=${OFFLOAD_MIN_BATCH:-default(32)}"
 echo "If startup fails with CUDA OOM: LLM_UBATCH=256, or LLM_NCMOE=$((NCMOE+1)), or LLM_MOE_CACHE_MIB=512"

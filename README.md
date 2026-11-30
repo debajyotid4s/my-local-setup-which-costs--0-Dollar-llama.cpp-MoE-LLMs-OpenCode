@@ -66,7 +66,7 @@ Check it before opening the agent:
 ```bash
 curl -sf http://127.0.0.1:8080/health
 curl -sf http://127.0.0.1:8080/v1/models | jq '.data[0].id'
-opencode api get /api/model/default | jq .context
+curl -sf http://127.0.0.1:8080/slots | jq '.[0].n_ctx'
 ```
 
 Then work in a project:
@@ -135,7 +135,7 @@ configured with environment variables:
 
 | Variable | Default | Effect |
 |---|---|---|
-| `LLM_CTX` | `262144` | Context window; `131072` saves ~1.3 GB VRAM |
+| `LLM_CTX` | `262144` | Context window; `131072` saves ~1.3 GB VRAM, `65536` fits the prompt cache |
 | `LLM_NCMOE` | `18` | MoE layers whose experts stay in host RAM; lower = more VRAM |
 | `LLM_UBATCH` / `LLM_BATCH` | 512 / 2048 | Micro-batch / batch |
 | `LLM_KV_K` / `LLM_KV_V` | `q8_0` / `q8_0` | KV cache quantisation |
@@ -145,8 +145,11 @@ configured with environment variables:
 | `LLM_MODEL` / `LLM_PORT` | — | Override GGUF path / port |
 
 Do not set `--reasoning-budget` in the launcher: the adaptive controller owns per-request budgets.
-Keep OpenCode's `limit.context` at or below `LLM_CTX`. Resource safety: if the host reboots under
-load, raise `LLM_NCMOE`, lower `LLM_CTX`, and add swap. The launcher keeps mmap and applies no
+Keep OpenCode's `limit.context` at or below `LLM_CTX`. At 256K a full prompt state is ~3.2 GiB,
+above `LLM_CACHE_RAM=1536`; llama.cpp skips saving states above the cap, so sessions longer than
+~123K tokens re-prefill after a slot switch. Use `LLM_CTX=65536` when you need the cache more than
+the window, or raise `LLM_CACHE_RAM` only if host RAM allows. Resource safety: if the host reboots
+under load, raise `LLM_NCMOE`, lower `LLM_CTX`, and add swap. The launcher keeps mmap and applies no
 cgroup cap.
 
 ## Repository layout
@@ -193,7 +196,9 @@ Two separate uses:
 | `no kernel image is available` | Rebuild for the right `CMAKE_CUDA_ARCHITECTURES` |
 | CUDA OOM at load | Raise `LLM_NCMOE`; lower `LLM_CTX` / `LLM_UBATCH` / `LLM_MOE_CACHE_MIB` |
 | Low GPU utilisation | Expected: experts run on CPU. Lower `LLM_NCMOE` |
-| Every turn re-reads history | Prompt cache invalidated; do not edit `HANDOFF.md` mid-session |
+| Every turn re-reads history | Prompt state exceeds `LLM_CACHE_RAM` (log: `prompt state size ... exceeds cache size limit`); lower `LLM_CTX` or raise the cap. Do not edit `HANDOFF.md` mid-session |
+| First prompt takes minutes / "hello" waits | Check `curl -s localhost:8080/slots`; a large @-attachment or a queued request is pre-filling. Do not @-attach notebooks or datasets. |
+| ESC does not stop a prompt | This llama.cpp build has no HTTP cancel; run `llm-stop.sh` then `llm-up.sh` |
 | Request dies after ~5 min | `headerTimeout` and `chunkTimeout` must be `false` |
 | Tool calls arrive as text | Ensure `--jinja`; re-download the GGUF |
 | Port 8080 busy | `llm-stop.sh`, or set `LLM_PORT` and update `baseURL` |
