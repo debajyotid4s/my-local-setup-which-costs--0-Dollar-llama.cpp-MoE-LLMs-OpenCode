@@ -44,9 +44,10 @@ Tool calls never re-classify the prompt; they only feed the upgrade gates.
 | DEEP | on | `thinking_budget_tokens: 32768` | named cue, named structure, or prior turn failure |
 
 DEEP needs a positive named signal; ambiguity is NORMAL. FAST is a semantic exclusion of tool
-use. Upgrades are one-way for the session: Gate 1 promotes FAST → NORMAL on the first tool
-result; Gate 2 promotes NORMAL → DEEP at four distinct tool rounds. A tool failing twice with
-the same input produces a synthetic "change approach" message.
+use. Upgrades are one-way **within a turn** (ADR-010): every prompt is classified afresh, so one
+hard task does not pin the session at DEEP. Gate 1 promotes FAST → NORMAL on the first tool
+result of the turn; Gate 2 promotes NORMAL → DEEP at four distinct tool rounds of the turn. A tool
+failing twice with the same input produces a synthetic "change approach" message.
 
 ## Memory and roles
 
@@ -56,4 +57,5 @@ the same input produces a synthetic "change approach" message.
 - `<project>/.agent/SCRATCH.md`: append-only journal, git-excluded.
 
 Agents: built-in Build, Plan, Explore; one custom read-only Reviewer per project. Delegation is
-sequential because the server has one slot.
+sequential by default (one slot). `LLM_PARALLEL=N` is opt-in (ADR-013) and `deliberate` uses the
+extra slots; it refuses on a single slot.

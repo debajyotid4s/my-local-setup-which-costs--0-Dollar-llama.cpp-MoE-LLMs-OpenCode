@@ -54,8 +54,12 @@ const NORMAL_GUARD: GuardLimits = {
 }
 
 const DEEP_GUARD: GuardLimits = {
-  // A safety limit, not an effort level.
-  maxReasoningChars: 24_000,
+  // A safety limit, not an effort level. It must sit ABOVE what the token budget
+  // can produce (32768 tokens is roughly 130k characters), otherwise the guard
+  // silently turns DEEP into something shallower than NORMAL (8192 tokens, no
+  // character cap). 120k characters keeps DEEP >= NORMAL for every tokenizer ratio
+  // seen on this model; the token budget remains the real ceiling.
+  maxReasoningChars: 120_000,
   repeatMinLength: 96,
   repeatCount: 3,
   repeatWindow: 2000,
@@ -156,9 +160,36 @@ export function countToolRounds(messages: readonly unknown[]): number {
   return ids.size > 0 ? ids.size : results
 }
 
+/**
+ * The messages of the CURRENT turn: everything after the last user message.
+ * A request body carries the whole conversation, so counting tool results over all of
+ * it (as the gates did before) promoted every long session to DEEP permanently and made
+ * FAST impossible after the first tool call. When there is no user message the whole
+ * list is the turn.
+ */
+export function currentTurn(messages: readonly unknown[]): readonly unknown[] {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i]
+    if (isRecord(message) && message.role === "user") return messages.slice(i + 1)
+  }
+  return messages
+}
+
+export function hasToolResultInTurn(messages: readonly unknown[]): boolean {
+  return hasToolResult(currentTurn(messages))
+}
+
+export function countToolRoundsInTurn(messages: readonly unknown[]): number {
+  return countToolRounds(currentTurn(messages))
+}
+
 const RANK: Record<ReasoningMode, number> = { FAST: 0, NORMAL: 1, DEEP: 2 }
 
-/** Upgrades are one-way for the session: never return to a lower mode. */
+/**
+ * Upgrades are one-way WITHIN a turn: a gate never returns to a lower mode. A new user
+ * prompt is classified afresh (see the prompt hook), so a session does not stay DEEP
+ * forever because of one hard task.
+ */
 export function higherPolicy(current: ReasoningPolicy, incoming: ReasoningPolicy): ReasoningPolicy {
   return RANK[incoming.mode] > RANK[current.mode] ? incoming : current
 }

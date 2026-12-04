@@ -44,3 +44,23 @@ until Phase 4 names a need.
 - [ ] repeated failing tool call stops at 2
 - [ ] VRAM/RAM steady state recorded; `LLM_NCMOE` tuned if needed
 - [ ] all findings written to `docs/decisions.md`
+
+## Phase 5 — Control and parallelism (verify on the machine; none of this ran against a live OpenCode/GPU yet)
+
+- [ ] `scripts/diagnose-cancel.sh` run once; result recorded in `docs/decisions.md` (ADR-011)
+- [ ] Esc x2 (with a pause), `/stop` and `scripts/llm-cancel.sh` each tried on a long prefill; log shows `abort: slot released`
+- [ ] adaptive-reasoning log shows a new prompt resetting to NORMAL/FAST after a DEEP turn
+- [ ] `LLM_PARALLEL=4 ./llm-up.sh`: loads, `/slots` has 4 entries, free VRAM >= 400 MiB at idle
+- [ ] `scripts/bench-parallel.sh`: aggregate tokens/s for 3 concurrent requests recorded
+- [ ] `deliberate` returns a verdict on a real decision; Esc cancels all paths
+- [ ] edit of an unread file is refused with "Read-before-edit"; the same edit succeeds after a read
+- [ ] agent calls `question` for a dependency or API-shape choice instead of deciding
+
+## Phase 6 — Working loop (try on one real task before keeping it)
+
+- [ ] `/plan <small real task>` writes `.agent/PLAN.md` with runnable done-when checks and stops for a go-ahead
+- [ ] the agent updates sub-task statuses and the attempts table while working
+- [ ] after a deliberately failing check, it states one hypothesis, changes one thing, and stops after the retry limit
+- [ ] `/verify` quotes real command output per check; a check it did not run is reported NOT MET
+- [ ] a model script gets `--smoke` (CPU, 2 steps, checkpoint round-trip) and it passes
+- [ ] note which steps the model skipped or ignored; that list decides what, if anything, needs mechanical enforcement

@@ -43,6 +43,7 @@
 #   LLM_USE_MTP=1 ./llm-up.sh     # optional; consumes extra runtime/VRAM
 #   LLM_MMPROJ=/path/to/mmproj-Ornith-1.5-35B-A3B-f16.gguf ./llm-up.sh
 #   LLM_THINKING=0 ./llm-up.sh    # non-thinking mode; shifts sampling defaults
+#   LLM_PARALLEL=4 ./llm-up.sh    # parallel mode: 4 slots share ONE 256K KV pool (see README)
 #
 # Environment overrides:
 #   LLM_MODEL, LLM_SERVER, LLM_HOST, LLM_PORT
@@ -50,6 +51,7 @@
 #   LLM_FIT_TARGET=1536 (MiB per GPU), LLM_MOE_CACHE_MIB=1024
 #   LLM_CACHE_RAM=1536 (MiB), LLM_BATCH=2048, LLM_UBATCH=512
 #   LLM_KV_K=q8_0, LLM_KV_V=q8_0
+#   LLM_PARALLEL=1 (slots; >1 adds --kv-unified so all slots share the LLM_CTX pool)
 #   LLM_THREADS, LLM_THREADS_BATCH
 #   LLM_THINKING=1 (1=thinking/default, 0=non-thinking)
 #   Sampling defaults are mode-dependent (Qwen3 model card recommendations):
@@ -86,6 +88,7 @@ CTX_CHECKPOINTS="${LLM_CTX_CHECKPOINTS:-}"
 CHECKPOINT_EVERY="${LLM_CHECKPOINT_EVERY:-}"
 KV_K="${LLM_KV_K:-q8_0}"
 KV_V="${LLM_KV_V:-q8_0}"
+PARALLEL="${LLM_PARALLEL:-1}"
 THREADS="${LLM_THREADS:-}"
 THREADS_BATCH="${LLM_THREADS_BATCH:-}"
 
@@ -129,6 +132,8 @@ Build with CUDA support for sm_70 (see build instructions at the top of this fil
 [[ "$PORT" =~ ^[0-9]+$ ]] && (( PORT >= 1 && PORT <= 65535 )) \
   || fail "LLM_PORT must be an integer from 1 to 65535 (got '$PORT')."
 
+[[ "$PARALLEL" =~ ^[1-9][0-9]*$ ]] && (( PARALLEL <= 8 )) \
+  || fail "LLM_PARALLEL must be an integer from 1 to 8 (got '$PARALLEL')."
 for name in CTX NCMOE FIT_TARGET MOE_CACHE_MIB CACHE_RAM BATCH UBATCH TOP_K COMPACTION_AT; do
   value="${!name}"
   [[ "$value" =~ ^[0-9]+$ ]] || fail "$name must be a non-negative integer (got '$value')."
@@ -302,6 +307,17 @@ if [[ -n "$CHECKPOINT_EVERY" ]]; then
   fi
 fi
 
+# Parallel mode. Without --kv-unified the context is split evenly (4 slots at 256K would give each
+# slot only 64K, and the main agent would lose its window). With it, every slot may use the whole
+# pool, so total tokens across slots must stay below LLM_CTX. Slot 0 is the main agent; the
+# `deliberate` plugin pins its work to slots 1..N-1 so it never evicts the main KV state.
+PARALLEL_ARGS=()
+if (( PARALLEL > 1 )); then
+  require_option --kv-unified
+  PARALLEL_ARGS+=(--kv-unified)
+  warn "LLM_PARALLEL=$PARALLEL: after load, check free VRAM (nvidia-smi) and run scripts/bench-parallel.sh. Each extra slot adds a little recurrent-state memory; if VRAM is tight raise LLM_NCMOE or lower LLM_MOE_CACHE_MIB."
+fi
+
 # Optional MTP: the GGUF contains an MTP layer, but leave it off by default to
 # preserve VRAM for the context window. Enable only after the base model is stable.
 if [[ "$USE_MTP" == "1" ]]; then
@@ -329,7 +345,11 @@ if [[ -n "$LOG_FILE" ]]; then mkdir -p "$(dirname "$LOG_FILE")"; fi
 echo "llama-server: $SERVER_VERSION"
 echo "Binary:      $SERVER"
 echo "Model:       $MODEL ($MODEL_GIB GiB on disk)"
-echo "Context:     $CTX tokens | one slot | KV K=$KV_K V=$KV_V"
+if (( PARALLEL > 1 )); then
+  echo "Context:     $CTX tokens shared by $PARALLEL slots (--kv-unified; slot 0 = main agent) | KV K=$KV_K V=$KV_V"
+else
+  echo "Context:     $CTX tokens | one slot | KV K=$KV_K V=$KV_V"
+fi
 echo "CPU MoE:     first $NCMOE of 40 layers kept in host RAM"
 if [[ "$FIT" == "on" ]]; then
   echo "GPU layers:  $N_GPU_LAYERS | auto-fit ON, target ${FIT_TARGET} MiB"
@@ -368,7 +388,7 @@ SERVER_ARGS=(
   --n-gpu-layers "$N_GPU_LAYERS"
   --fit "$FIT"
   --ctx-size "$CTX"
-  --parallel 1
+  --parallel "$PARALLEL"
   --flash-attn on
   --cache-type-k "$KV_K"
   --cache-type-v "$KV_V"
@@ -386,6 +406,7 @@ SERVER_ARGS=(
   --host "$HOST"
   --port "$PORT"
   ${PLACEMENT[@]+"${PLACEMENT[@]}"}
+  ${PARALLEL_ARGS[@]+"${PARALLEL_ARGS[@]}"}
   "${EXTRA[@]}"
 )
 

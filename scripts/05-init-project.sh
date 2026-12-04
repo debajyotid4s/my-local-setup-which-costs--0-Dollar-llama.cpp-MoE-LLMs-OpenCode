@@ -3,6 +3,7 @@
 # Prepares a project for the "no re-teaching" workflow:
 #   .agent/HANDOFF.md   long-term memory, auto-loaded on every request (keep it short and stable)
 #   .agent/SCRATCH.md   working journal, NOT auto-loaded (append-only)
+#   .agent/PLAN.md      task ledger written by /plan, updated by /verify (NOT auto-loaded)
 #   opencode.json       project config that loads .agent/HANDOFF.md via "instructions"
 #   AGENTS.md           skeleton (only if the project has none; run /init in OpenCode afterwards)
 # Existing files are never overwritten.
@@ -33,6 +34,13 @@ if [[ -f "$PROJECT/.agent/SCRATCH.md" ]]; then
 else
   : > "$PROJECT/.agent/SCRATCH.md"
   echo "created .agent/SCRATCH.md"
+fi
+
+if [[ -f "$PROJECT/.agent/PLAN.md" ]]; then
+  echo "kept existing .agent/PLAN.md"
+else
+  cp "$T/PLAN.md" "$PROJECT/.agent/PLAN.md"
+  echo "created .agent/PLAN.md (task ledger for /plan and /verify; NOT auto-loaded)"
 fi
 
 if [[ -f "$PROJECT/opencode.json" ]]; then

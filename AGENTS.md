@@ -6,7 +6,8 @@ with an adaptive-reasoning controller and file-based memory. The full design is 
 
 ## Invariants
 
-- **One model, one slot.** No second model and no parallel agents; `--parallel 1` is deliberate.
+- **One model.** No second model. `--parallel 1` is the default; `LLM_PARALLEL=N` (with `--kv-unified`) is opt-in, slot 0 stays
+  with the main agent, and `deliberate` pins to slots 1..N-1 (ADR-013).
 - **Adaptive reasoning owns thinking.** FAST/NORMAL/DEEP policies and the two upgrade gates live in
   `config/plugins/adaptive-reasoning/`. Do not also set `--reasoning-budget` in the launcher.
 - **Compaction is safe-point only.** `compaction.auto: false`; `deferred-compaction` decides.
@@ -36,7 +37,11 @@ and refuses mismatched CUDA versions.
 | `config/opencode.json` | Provider, permissions, MCP servers, compaction settings |
 | `config/AGENTS.global.md` | Global completion protocol, deployed as `~/.config/opencode/AGENTS.md` |
 | `config/plugins/deferred-compaction/` | Safe-point compaction controller |
-| `config/plugins/adaptive-reasoning/` | Policy classifier, upgrade gates, loop guard, tests |
+| `config/plugins/adaptive-reasoning/` | Policy classifier, per-turn gates, loop guard, abort watchdog, tests |
+| `config/plugins/deliberate/` | Parallel multi-path reasoning tool (opt-in install) |
+| `config/plugins/decision-gate/` | Ask-protocol reminder, read-before-edit ledger (opt-in install) |
+| `config/commands/plan.md`, `verify.md`, `config/project-templates/PLAN.md` | Working loop: plan ledger, `/plan`, `/verify` |
+| `config/plugins/session-control/` | `/stop` command (opt-in install) |
 | `config/project-templates/` | Project `AGENTS.md`, `HANDOFF.md`, `opencode.json` skeletons |
 | `docs/` | Spec, architecture, decisions, phase checklist |
 | `scripts/` | Install, build, download, config, project init, Docker isolation, launch |
@@ -48,6 +53,8 @@ cd config/plugins/adaptive-reasoning
 npx -y tsx reasoning-policy.test.ts
 npx -y tsx reasoning-loop-guard.test.ts
 npx -y tsx adaptive-reasoning.test.ts
+cd ../deliberate && npx -y tsx deliberate.test.ts
+cd ../decision-gate && npx -y tsx decision-gate.test.ts
 ```
 
 `deferred-compaction` tests are documented in its README. After a design change, update

@@ -4,8 +4,10 @@ A local-first coding agent for one NVIDIA GPU workstation. OpenCode orchestrates
 `llama-server` serves Ornith-1.5-35B-A3B, and a small plugin stack decides how much thinking each
 request gets. No API keys, no cloud inference, no vector database.
 
-- **One model, one slot.** Ornith-1.5-35B-A3B IQ4_XS on llama.cpp, 256K context.
-- **Adaptive reasoning.** FAST/NORMAL/DEEP policies, upgraded mid-turn when the work gets harder.
+- **One model.** Ornith-1.5-35B-A3B IQ4_XS on llama.cpp, 256K context; one slot by default, opt-in parallel slots.
+- **Adaptive reasoning.** FAST/NORMAL/DEEP chosen per prompt, upgraded mid-turn when the work gets harder.
+- **Parallel thinking.** `deliberate` runs independent reasoning paths side by side; disagreement means "ask the user".
+- **Decision control.** Ask protocol, read-before-edit ledger and permission rules keep the model from deciding alone.
 - **File memory.** `.agent/HANDOFF.md` and `.agent/SCRATCH.md`, no database.
 - **Safe tools.** Shell, files, git; Context7 + Playwright MCP; Docker isolation for untrusted code.
 
@@ -108,13 +110,79 @@ Tool calls are executed by OpenCode directly. Context compaction runs only at a 
 | NORMAL | on | `thinking_budget_tokens: 8192` |
 | DEEP | on | `thinking_budget_tokens: 32768` |
 
-DEEP needs a named cue or a failed previous turn; ambiguity stays NORMAL. Upgrades are one-way for
-the session: FAST → NORMAL on the first tool result, NORMAL → DEEP at four tool rounds. Repeated
+DEEP needs a named cue or a failed previous turn; ambiguity stays NORMAL. Every prompt is classified afresh; upgrades are
+one-way inside a turn: FAST → NORMAL on the first tool result of the turn, NORMAL → DEEP at four tool rounds of the turn. Repeated
 reasoning is cut through `/v1/chat/completions/control`; an identical tool failure twice injects a
 "change approach" notice.
 
 Decisions are logged to `~/.local/share/opencode/adaptive-reasoning.log`. Details:
 [`config/plugins/adaptive-reasoning/README.md`](config/plugins/adaptive-reasoning/README.md).
+
+## Starting clean (retire an old setup, keep the models)
+
+Unzip this repo into a NEW folder and leave the old one until you are done. Then:
+
+```bash
+./scripts/00-clean-old-setup.sh                    # dry run: lists what it would move, changes nothing
+./scripts/00-clean-old-setup.sh --apply --llama all --keep-auth
+# add --system to also remove the docker wrapper and its sudoers rule (asks for sudo)
+```
+
+It MOVES the old OpenCode config, data, state, cache, `~/llm-server.log*` and (with `--llama all`) `~/llama.cpp` into
+`~/old-setup-archive-<time>/`; it deletes nothing, refuses to touch any folder that contains a `.gguf` file or your model
+directory, and leaves the opencode binary, apt packages, pipx/`hf`, shell rc files and per-project files alone (rc files
+and systemd units are only reported). `--keep-auth` leaves OpenCode's provider logins in place. Remove the archive yourself
+once you are sure. Quit OpenCode first (the script refuses otherwise); it stops llama-server itself.
+
+Then install: `01-install-deps.sh` (skip if already done), `02-build-llama-cpp.sh` (needed after `--llama all`; a fresh
+clone also gives a current build), skip `03` while the GGUF is at `~/models/ornith1.5/Ornith-1.5-35B-A3B-IQ4_XS.gguf`,
+`04-install-opencode-config.sh`, `06-install-docker-isolation.sh` if you use the isolated runner, `05-init-project.sh <project>`
+per project, then `llm-up.sh`. `opencode --version` must be 2.x.
+
+## Working loop (project tasks, model scripts)
+
+`/plan <task>` frames the goal, writes runnable done-when checks and ordered sub-tasks to `.agent/PLAN.md`, asks about
+anything that is yours to decide, and stops for your go-ahead. The agent then works one sub-task at a time and
+keeps the plan current. A failed check means one hypothesis, one change, a rerun, and after 2 attempts per hypothesis
+(3 hypotheses per sub-task) it stops and reports. `/verify` runs every check, quotes real output, calls `reviewer`,
+and reports MET / NOT MET. For Python train/eval/infer files the rules in `config/AGENTS.global.md` require shared
+preprocessing and model modules, a `--smoke` mode (CPU, 2 steps, checkpoint round-trip) and no real GPU training while
+the llama.cpp server holds the card. This is prompting and structure: how well the model follows it is unmeasured
+(ADR-015, Phase 6).
+
+Optional plugins (parallel `deliberate`, `decision-gate`, `/stop`) install only with
+`OPENCODE_EXTRAS=1 ./scripts/04-install-opencode-config.sh`.
+
+## Parallel mode (opt-in)
+
+```bash
+LLM_PARALLEL=4 ./scripts/ornith-1.5-35b-a3b/llm-up.sh 2>&1 | tee -a ~/llm-server.log
+curl -s localhost:8080/slots | jq length        # 4
+nvidia-smi --query-gpu=memory.free --format=csv  # want >= 400 MiB at idle
+./scripts/bench-parallel.sh                      # aggregate tokens/s for 1..4 concurrent requests
+```
+
+All slots share the one 256K pool (`--kv-unified`), so the main session plus the other slots' prompts must stay
+below `LLM_CTX`. Slot 0 serves the main agent; `deliberate` pins to slots 1-3, and parallel subagent calls land on the
+free slots. If load fails with CUDA OOM, raise `LLM_NCMOE` or lower `LLM_MOE_CACHE_MIB`; if the bench shows little gain,
+go back to `LLM_PARALLEL=1` (nothing else changes; `deliberate` then refuses).
+
+## Decisions and evidence
+
+The agent is told, and mechanically held, to ask instead of guess: static protocol in the system prompt, the
+`deliberate` verdict (`split`/`needs_user` means ask), a read-before-edit ledger, and permission rules that ask before
+dependency changes, history rewrites, config/lock files and anything outside the project. See
+`config/plugins/decision-gate/README.md` and ADR-014. The rules are in `config/opencode.json`; loosen a rule there if it asks too often.
+
+## Interrupting a turn
+
+OpenCode's interrupt needs the key pressed twice within about a second ("esc again to interrupt"), and two Escapes that
+arrive together are read as one key, which is easy to hit in a VS Code terminal. Order of attempts: Esc, short pause, Esc;
+then `/stop`; then `scripts/llm-cancel.sh`; then `llm-stop.sh` + `llm-up.sh`. Run `scripts/diagnose-cancel.sh` once: it
+tells you whether llama.cpp frees a slot on disconnect (then the problem is the keystroke path), or not (use `llm-cancel.sh`).
+`scripts/llm-status.sh [-w]` shows slot state and live prefill progress, so a running prefill is never invisible.
+The adaptive-reasoning log records `abort: slot released Ns after interrupt` or `abort: slot STILL BUSY` after every abort.
+Optional extra key (tui.json): `{"$schema":"https://opencode.ai/tui.json","keybinds":{"session_interrupt":["escape","ctrl+g"]}}`.
 
 ## Memory
 
@@ -141,6 +209,7 @@ configured with environment variables:
 | `LLM_KV_K` / `LLM_KV_V` | `q8_0` / `q8_0` | KV cache quantisation |
 | `LLM_MOE_CACHE_MIB` | `1024` | VRAM cache for CPU-resident experts; lower on OOM |
 | `LLM_CACHE_RAM` | `1536` | Host-RAM cap for the idle prompt cache (MiB) |
+| `LLM_PARALLEL` | `1` | Slots. `>1` adds `--kv-unified`; slot 0 = main agent (see Parallel mode) |
 | `LLM_THINKING` | `1` | `0` = non-thinking sampling (0.7 / 0.8) |
 | `LLM_MODEL` / `LLM_PORT` | — | Override GGUF path / port |
 
@@ -162,17 +231,22 @@ cgroup cap.
 ├── config/
 │   ├── opencode.json              provider, permissions, MCP, compaction
 │   ├── AGENTS.global.md           global completion protocol
-│   ├── commands/handoff.md
+│   ├── commands/                  handoff.md, plan.md, verify.md
 │   ├── project-templates/         used by 05-init-project.sh
 │   └── plugins/
 │       ├── deferred-compaction/
-│       └── adaptive-reasoning/
+│       ├── adaptive-reasoning/
+│       ├── deliberate/            parallel multi-path reasoning tool
+│       ├── decision-gate/         ask protocol + read-before-edit ledger
+│       └── session-control/       /stop
 └── scripts/
+    ├── 00-clean-old-setup.sh
     ├── 01-install-deps.sh
     ├── 02-build-llama-cpp.sh
     ├── 03-download-model.sh
     ├── 04-install-opencode-config.sh
     ├── 05-init-project.sh
+    ├── diagnose-cancel.sh  bench-parallel.sh  llm-status.sh  llm-cancel.sh
     ├── 06-install-docker-isolation.sh
     ├── docker-isolated.sh
     └── ornith-1.5-35b-a3b/{llm-up.sh,llm-stop.sh}
@@ -198,7 +272,7 @@ Two separate uses:
 | Low GPU utilisation | Expected: experts run on CPU. Lower `LLM_NCMOE` |
 | Every turn re-reads history | Prompt state exceeds `LLM_CACHE_RAM` (log: `prompt state size ... exceeds cache size limit`); lower `LLM_CTX` or raise the cap. Do not edit `HANDOFF.md` mid-session |
 | First prompt takes minutes / "hello" waits | Check `curl -s localhost:8080/slots`; a large @-attachment or a queued request is pre-filling. Do not @-attach notebooks or datasets. |
-| ESC does not stop a prompt | This llama.cpp build has no HTTP cancel; run `llm-stop.sh` then `llm-up.sh` |
+| ESC does not stop a prompt | See Interrupting a turn: Esc, pause, Esc; `/stop`; `scripts/llm-cancel.sh`; restart. `scripts/diagnose-cancel.sh` tells which layer fails |
 | Request dies after ~5 min | `headerTimeout` and `chunkTimeout` must be `false` |
 | Tool calls arrive as text | Ensure `--jinja`; re-download the GGUF |
 | Port 8080 busy | `llm-stop.sh`, or set `LLM_PORT` and update `baseURL` |
@@ -213,6 +287,8 @@ cd config/plugins/adaptive-reasoning
 npx -y tsx reasoning-policy.test.ts
 npx -y tsx reasoning-loop-guard.test.ts
 npx -y tsx adaptive-reasoning.test.ts
+cd ../deliberate && npx -y tsx deliberate.test.ts
+cd ../decision-gate && npx -y tsx decision-gate.test.ts
 ```
 
 `deferred-compaction` has its own tests in its README. Record design changes in

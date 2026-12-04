@@ -6,9 +6,9 @@ Nov 29, 2026 · @themachinist
 
 This document is the complete implementation specification for a professional-grade local agentic coding system on a single NVIDIA GPU workstation. An agent reading this should use it to build the target state from scratch, verify an existing installation, or extend it in phase order.
 
-The system is intentionally narrow: OpenCode orchestrates all tasks, the adaptive reasoning controller decides how much thinking each request gets, and llama.cpp serves Ornith-1.5-35B-A3B as the single inference endpoint. Memory is files. Tools are shell, files, git, and two MCP servers. Nothing else until Phase 4 evaluation proves a gap.
+The system is intentionally narrow: OpenCode orchestrates all tasks, the adaptive reasoning controller decides how much thinking each request gets, and llama.cpp serves Ornith-1.5-35B-A3B as the single inference endpoint. Memory is files. Tools are shell, files, git, and two MCP servers. Phase 4 evaluation named three further needs, now in the stack table below: parallel multi-path reasoning (`deliberate`), an ask-or-verify layer (`decision-gate`), and a working-loop command set (`/plan`, `/verify`, `/stop`).
 
-**Implementation rule:** complete Phase 1 through 4 in order. Do not add components outside the stack table until Phase 4 evaluation names a specific need.
+**Implementation rule:** complete Phase 1 through 4 in order. Phase 4 evaluation (ADR-013, ADR-014, ADR-015) named specific needs; those components are in the stack table below and install only on request (`OPENCODE_EXTRAS=1`). Do not add anything further outside the table until a later phase evaluation names a need.
 
 ## Architecture
 
@@ -21,37 +21,44 @@ All inference flows through the adaptive reasoning controller, which sets the th
 Repo layout after full setup. Files marked `← build` are created during the phase listed.
 
 ```
-qwen-v100-opencode/
+Agentic_Setup/
 ├── Dockerfile
 ├── README.md
 ├── docs/
-│   ├── architecture.md        ← export of this document
-│   ├── decisions.md           ← architecture decision records (create as decisions are made)
+│   ├── spec.md                ← this document (source of truth)
+│   ├── architecture.md        ← working export of this document
+│   ├── decisions.md           ← ADR-001..015
 │   └── setup-phases.md        ← phase checklist (track progress here)
 ├── config/
 │   ├── opencode.json
 │   ├── AGENTS.global.md       ← global agent instructions, all projects
 │   ├── commands/
-│   │   └── handoff.md
+│   │   ├── handoff.md
+│   │   ├── plan.md            ← /plan (Phase 6)
+│   │   └── verify.md          ← /verify (Phase 6)
+│   ├── project-templates/     ← used by 05-init-project.sh
 │   └── plugins/
 │       ├── deferred-compaction/
-│       │   ├── plugin.ts
-│       │   └── README.md
-│       └── adaptive-reasoning/    ← build Phase 2
-│           ├── plugin.ts
-│           └── README.md
+│       │   ├── index.ts  plugin.ts  state.ts  README.md
+│       ├── adaptive-reasoning/    ← build Phase 2
+│       │   ├── index.ts  adaptive-reasoning.ts  reasoning-policy.ts
+│       │   ├── reasoning-loop-guard.ts  README.md  *.test.ts
+│       ├── deliberate/            ← Phase 5 (opt-in, OPENCODE_EXTRAS=1)
+│       │   ├── index.ts  deliberate.ts  deliberate.test.ts  README.md
+│       ├── decision-gate/         ← Phase 5 (opt-in)
+│       │   ├── index.ts  decision-gate.ts  decision-gate.test.ts  README.md
+│       └── session-control/       ← Phase 5 (opt-in): /stop
 └── scripts/
+    ├── 00-clean-old-setup.sh
     ├── 01-install-deps.sh
     ├── 02-build-llama-cpp.sh
     ├── 03-download-model.sh
     ├── 04-install-opencode-config.sh
     ├── 05-init-project.sh
-    ├── ornith-1.5-35b-a3b/
-    │   ├── llm-up.sh
-    │   └── llm-stop.sh
-    └── qwen3.6-35b-a3b/
-        ├── llm-up.sh
-        └── llm-stop.sh
+    ├── 06-install-docker-isolation.sh
+    ├── docker-isolated.sh
+    ├── llm-status.sh  llm-cancel.sh  diagnose-cancel.sh  bench-parallel.sh
+    └── ornith-1.5-35b-a3b/{llm-up.sh,llm-stop.sh}
 ```
 
 Each project initialized by `05-init-project.sh`:
@@ -69,7 +76,7 @@ Each project initialized by `05-init-project.sh`:
 
 ## Stack
 
-Final decisions. Add nothing outside this table until Phase 4 evaluation names a specific need.
+Final decisions. Phase 4 evaluation (ADR-013/014/015) named three further needs; those rows are marked Phase 5–6 and install only with `OPENCODE_EXTRAS=1`. Add nothing else until a later evaluation names a need.
 
 | Component | Status | Purpose |
 | --- | --- | --- |
@@ -77,11 +84,15 @@ Final decisions. Add nothing outside this table until Phase 4 evaluation names a
 | llama.cpp (b12375+) | Keep | Model serving |
 | OpenCode v2.3+ | Keep | Agent orchestration |
 | deferred-compaction plugin | Keep | Context lifecycle management |
-| adaptive-reasoning plugin | Build — Phase 2 | Difficulty-aware inference control |
+| adaptive-reasoning plugin | Keep — Phase 2 | Per-turn reasoning policy and upgrade gates |
+| `deliberate` plugin | Add — Phase 5 (opt-in) | Parallel multi-path reasoning; disagreement means ask |
+| `decision-gate` plugin | Add — Phase 5 (opt-in) | Ask protocol, read-before-edit ledger |
+| `session-control` plugin | Add — Phase 5 (opt-in) | `/stop` command |
+| `/plan`, `/verify` commands | Add — Phase 6 | Plan ledger, definition-of-done checks |
 | Git | Use | Recovery and change tracking |
 | Docker | Use | Isolated execution for untrusted code |
-| Context7 MCP | Add — Phase 3 | Current library documentation |
-| Playwright MCP | Add — Phase 3 | Browser automation |
+| Context7 MCP | Keep — Phase 3 | Current library documentation |
+| Playwright MCP | Keep — Phase 3 | Browser automation |
 | Tailscale | Optional | Remote access only if needed |
 | PostgreSQL / Qdrant / Redis | Do not add | No established need |
 | n8n / Kubernetes / Langfuse | Do not add | No established need |
@@ -99,6 +110,8 @@ Classifies each user prompt once, stores the policy for the session, and upgrade
 | DEEP | On | 32 768 tokens | Explicit cue ("think through", "reason step by step", "is this correct", "review this"), architecture design, security review, root-cause analysis, or prior turn ended in error or test failure. Not "this looks complex". |
 
 DEEP requires a named positive signal. When in doubt, classify NORMAL. FAST is a semantic exclusion of tool use — if ambiguous in any direction, FAST is wrong.
+
+Each policy also carries a reasoning-loop guard: a character safety cap plus a repetition detector. DEEP's cap is 120,000 characters — it must sit above what the 32,768-token budget can produce, otherwise the guard silently makes DEEP shallower than NORMAL (ADR-010). The cap is a safety limit, not an effort level; the token budget remains the real ceiling.
 
 ### Classifier (once per user prompt)
 
@@ -121,27 +134,25 @@ DEEP requires a named positive signal. When in doubt, classify NORMAL. FAST is a
 
 ### Upgrade gates (at every http.request before forwarding)
 
-Upgrades are one-way and permanent for the session.
+Upgrades are one-way **within a turn** (ADR-010). Every user prompt is classified afresh, so a session does not stay DEEP forever because of one hard task. The gates count only messages after the last user message.
 
-**Gate 1 — FAST to NORMAL.** Trigger: `session.policy === 'FAST'` and any message with `role === 'tool'` exists. A correctly classified FAST prompt never produces a tool call; if one appears, the classification was wrong by definition.
+**Gate 1 — FAST to NORMAL.** Trigger: `policy === 'FAST'` and a message with `role === 'tool'` exists in the current turn. A correctly classified FAST prompt never produces a tool call; if one appears, the classification was wrong by definition.
 
-**Gate 2 — NORMAL to DEEP.** Trigger: `session.policy === 'NORMAL'` and distinct tool-call/result pairs >= 4. Routine work (read, edit, test) finishes in 2-3 rounds; a turn still looping at round 4 has exceeded normal complexity.
+**Gate 2 — NORMAL to DEEP.** Trigger: `policy === 'NORMAL'` and distinct tool-call/result pairs in the current turn >= 4. Routine work (read, edit, test) finishes in 2-3 rounds; a turn still looping at round 4 has exceeded normal complexity.
 
 ```typescript
-function applyUpgradeGates(messages: Message[], session: Session): void {
-  if (session.policy === 'FAST') {
-    if (messages.some(m => m.role === 'tool')) {
-      session.policy = 'NORMAL';
-      log('policy upgraded FAST->NORMAL: tool call detected');
-    }
+function currentTurn(messages: Message[]): Message[] {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i].role === 'user') return messages.slice(i + 1);
   }
-  if (session.policy === 'NORMAL') {
-    const toolRounds = messages.filter(m => m.role === 'tool').length;
-    if (toolRounds >= TOOL_ROUND_THRESHOLD) {  // default: 4
-      session.policy = 'DEEP';
-      log('policy upgraded NORMAL->DEEP: ' + toolRounds + ' tool rounds');
-    }
-  }
+  return messages;
+}
+
+function applyUpgradeGates(messages: Message[], policy: Policy): Policy {
+  const turn = currentTurn(messages);
+  if (policy === 'FAST' && turn.some(m => m.role === 'tool')) return 'NORMAL';
+  if (policy === 'NORMAL' && countToolRounds(turn) >= TOOL_ROUND_THRESHOLD) return 'DEEP';
+  return policy;
 }
 ```
 
@@ -304,7 +315,7 @@ Do not give the agent access to the Docker socket. Do not mount the host filesys
 - `--no-context-shift`: required. Deferred-compaction depends on the server erroring at the context limit, not silently truncating history. Any build at or above commit 77e2db8 has this flag.
 - `--jinja`: required for the Qwen3/Ornith chat template.
 - `--reasoning on/off`: set by the launcher per `LLM_THINKING`. Do not set `--reasoning-budget` at the CLI — it overrides per-request `thinking_budget_tokens` and disables the adaptive reasoning controller.
-- `--parallel 1`: one slot. Sequential model; do not increase until Phase 4 justifies it.
+- `--parallel 1`: one slot by default. Sequential model; `LLM_PARALLEL=N` (with `--kv-unified`) is opt-in per ADR-013 and unmeasured on this machine. Slot 0 stays with the main agent, `deliberate` pins to slots 1..N-1, and `deliberate` refuses on a single slot.
 - Sampling defaults are mode-dependent (Qwen3 model card):
   - Thinking on: `temp=0.6  top_p=0.95  top_k=20  min_p=0.0`
   - Thinking off: `temp=0.7  top_p=0.8   top_k=20  min_p=0.0`
@@ -400,7 +411,7 @@ Acceptance: server starts cleanly, tool calling works end-to-end, git-based reco
 
 Acceptance: reasoning mode switches correctly per policy; upgrade gates fire on the right triggers; Reviewer produces useful output.
 
-- [ ] `config/plugins/adaptive-reasoning/plugin.ts` created and loaded by OpenCode
+- [ ] `config/plugins/adaptive-reasoning/index.ts` created and loaded by OpenCode
 - [ ] FAST prompt: no reasoning tokens in response (verify via server log or response metadata)
 - [ ] NORMAL prompt: `thinking_budget_tokens: 8192` in outgoing request (verify via plugin log)
 - [ ] DEEP prompt: `thinking_budget_tokens: 32768` in outgoing request

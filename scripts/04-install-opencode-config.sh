@@ -5,6 +5,9 @@
 #   AGENTS.md                       global working rules for the local model
 #   commands/handoff.md             the /handoff command
 #   plugins/deferred-compaction/    V2 safe-point compaction controller
+#   plugins/adaptive-reasoning/     per-turn reasoning policy, abort watchdog
+#   commands/plan.md, verify.md     the /plan and /verify commands
+#   (opt-in, OPENCODE_EXTRAS=1) plugins/deliberate, decision-gate, session-control
 # Existing files that differ are backed up as <file>.bak.<timestamp>.
 set -Eeuo pipefail
 
@@ -33,6 +36,8 @@ echo "Installing OpenCode files into $CFG"
 install_file "$ROOT/config/opencode.json"                  "$CFG/opencode.json"
 install_file "$ROOT/config/AGENTS.global.md"               "$CFG/AGENTS.md"
 install_file "$ROOT/config/commands/handoff.md"            "$CFG/commands/handoff.md"
+install_file "$ROOT/config/commands/plan.md"               "$CFG/commands/plan.md"
+install_file "$ROOT/config/commands/verify.md"             "$CFG/commands/verify.md"
 install_file "$ROOT/config/plugins/deferred-compaction/index.ts" "$CFG/plugins/deferred-compaction/index.ts"
 install_file "$ROOT/config/plugins/deferred-compaction/plugin.ts" "$CFG/plugins/deferred-compaction/plugin.ts"
 install_file "$ROOT/config/plugins/deferred-compaction/state.ts" "$CFG/plugins/deferred-compaction/state.ts"
@@ -40,6 +45,17 @@ install_file "$ROOT/config/plugins/adaptive-reasoning/index.ts" "$CFG/plugins/ad
 install_file "$ROOT/config/plugins/adaptive-reasoning/adaptive-reasoning.ts" "$CFG/plugins/adaptive-reasoning/adaptive-reasoning.ts"
 install_file "$ROOT/config/plugins/adaptive-reasoning/reasoning-policy.ts" "$CFG/plugins/adaptive-reasoning/reasoning-policy.ts"
 install_file "$ROOT/config/plugins/adaptive-reasoning/reasoning-loop-guard.ts" "$CFG/plugins/adaptive-reasoning/reasoning-loop-guard.ts"
+
+# Optional plugins, OFF unless asked for: OPENCODE_EXTRAS=1 ./04-install-opencode-config.sh
+# (deliberate needs LLM_PARALLEL>1; see README and ADR-013/014 for what they are and are not proven to do).
+EXTRAS=""
+[[ "${OPENCODE_EXTRAS:-0}" == "1" ]] && EXTRAS="deliberate decision-gate session-control"
+for plugin in $EXTRAS; do
+  for f in "$ROOT/config/plugins/$plugin/"*; do
+    case "$f" in *.test.ts) continue ;; esac
+    [[ -f "$f" ]] && install_file "$f" "$CFG/plugins/$plugin/$(basename "$f")"
+  done
+done
 
 # The V1 plugin used the old @opencode-ai/plugin API and cannot load in V2.
 # Keep it as a backup instead of leaving a broken file in the plugin directory.

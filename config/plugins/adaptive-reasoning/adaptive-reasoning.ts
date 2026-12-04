@@ -9,7 +9,13 @@
 // "reasoning_end"}, which llama.cpp applies to the in-flight completion.
 //
 // Tool loops are separate: session.tool.called events feed ToolLoopGuard and
-// are logged. They never touch the token stream.
+// are logged. Two identical failures inject one "change approach" notice.
+//
+// Cancellation: the SSE tap is a pass-through TransformStream, not response.clone().
+// A tee()d body is only cancelled upstream when BOTH branches are cancelled, so the old
+// background reader could keep the socket to llama.cpp open after the user aborted, and
+// llama.cpp only frees a slot when the connection closes. After an abort the controller
+// also watches /slots and logs how long the slot took to release (see watchSlotRelease).
 //
 // No @opencode/plugin import here so the controller can be exercised without
 // the server. index.ts wraps it with Plugin.define.
@@ -20,12 +26,19 @@
 //   ADAPTIVE_REASONING_TOOL_REPEAT    identical consecutive calls to report (default: 3)
 //   ADAPTIVE_REASONING_TOOL_ROUNDS    NORMAL -> DEEP tool rounds (default: 4)
 //   ADAPTIVE_REASONING_DISABLE=1      load the plugin but register nothing
-//   ADAPTIVE_REASONING_MAX_REQUEST_BYTES  reject primary requests above this size
-//                                     (default: 4194304, 4 MiB)
+//   ADAPTIVE_REASONING_MAX_REQUEST_BYTES  reject primary or compaction requests above
+//                                     this size (default: 1048576, 1 MiB)
 //   ADAPTIVE_REASONING_LOG            decision log path (default:
 //                                     ~/.local/share/opencode/adaptive-reasoning.log)
+//   ADAPTIVE_REASONING_ABORT_GRACE_MS  how long to wait for llama.cpp to release the slot
+//                                     after an abort before warning (default: 15000; 0 = off)
+//   ADAPTIVE_REASONING_ABORT_RESTART_CMD  optional shell command run when the slot is still
+//                                     busy after the grace period AND the server has a
+//                                     single slot (for example: llm-stop.sh && llm-up.sh).
+//                                     Unset by default: the controller only logs.
 import { appendFileSync, mkdirSync } from "node:fs"
 import { dirname } from "node:path"
+import { exec } from "node:child_process"
 import {
   ReasoningLoopGuard,
   ToolLoopGuard,
@@ -34,9 +47,8 @@ import {
 } from "./reasoning-loop-guard.ts"
 import {
   classifyTask,
-  countToolRounds,
-  hasToolResult,
-  higherPolicy,
+  countToolRoundsInTurn,
+  hasToolResultInTurn,
   policyForMode,
   type ReasoningMode,
   type ReasoningPolicy,
@@ -117,6 +129,10 @@ interface RequestState {
   pending?: LoopTrigger
   ended: boolean
   reasoning: boolean
+  /** Base URL of the llama.cpp server (origin), used for /slots checks. */
+  origin: string
+  startedAt: number
+  finished: boolean
 }
 
 const log = (message: string): void => {
@@ -172,7 +188,10 @@ export const definition = {
     const defaultMode = parseMode(process.env.ADAPTIVE_REASONING_DEFAULT_MODE)
     const toolRepeat = positiveInt(process.env.ADAPTIVE_REASONING_TOOL_REPEAT, 3)
     const toolRounds = positiveInt(process.env.ADAPTIVE_REASONING_TOOL_ROUNDS, 4)
-    const maxRequestBytes = positiveInt(process.env.ADAPTIVE_REASONING_MAX_REQUEST_BYTES, 4 * 1024 * 1024)
+    const maxRequestBytes = positiveInt(process.env.ADAPTIVE_REASONING_MAX_REQUEST_BYTES, 1024 * 1024)
+    const graceRaw = Number(process.env.ADAPTIVE_REASONING_ABORT_GRACE_MS)
+    const abortGraceMs = Number.isFinite(graceRaw) && graceRaw >= 0 ? Math.floor(graceRaw) : 15_000
+    const restartCmd = process.env.ADAPTIVE_REASONING_ABORT_RESTART_CMD || ""
     const manages = (id: string) => providerID === "*" || id === providerID
     const scope = providerID === "*" ? undefined : { providerID }
 
@@ -192,11 +211,11 @@ export const definition = {
 
     await ctx.session.hook("prompt", (event) => {
       if (!event?.sessionID) return
-      const incoming = classifyTask(event.prompt?.text ?? "", {
+      // Every user prompt is classified afresh. The gates only ratchet upward INSIDE
+      // a turn; carrying DEEP across prompts made one hard task poison the session.
+      const policy = classifyTask(event.prompt?.text ?? "", {
         previousTurnFailed: failedTurns.has(event.sessionID),
       })
-      const previous = policies.get(event.sessionID)
-      const policy = previous ? higherPolicy(previous, incoming) : incoming
       failedTurns.delete(event.sessionID)
       policies.set(event.sessionID, policy)
       const setting = policy.reasoningEffortNone ? "effort=none" : `budget=${policy.budgetTokens}`
@@ -217,8 +236,14 @@ export const definition = {
     await ctx.session.hook(
       "http.request",
       async (event) => {
-        if (event.kind !== "primary" || !manages(event.model.providerID)) return
+        if (!manages(event.model.providerID)) return
         if (!new URL(event.request.url).pathname.endsWith("/chat/completions")) return
+
+        // The size guard covers primary AND compaction: a compaction request
+        // carries the whole history and can be just as oversized as a primary
+        // one. The reasoning policy below applies to primary only.
+        const isPrimary = event.kind === "primary"
+        if (!isPrimary && event.kind !== "compaction") return
 
         let raw: string
         try {
@@ -231,16 +256,25 @@ export const definition = {
         // OpenCode's token estimate can miss @-file attachments, which arrive as
         // raw text (a 9 MB JSONL file becomes ~2.5M tokens). Reject before the
         // request reaches llama.cpp instead of letting it exceed the context.
+        // ~4 bytes/token is the usual rough ratio for this model's tokenizer.
         if (raw.length > maxRequestBytes) {
+          const estTokens = Math.round(raw.length / 4)
           const mib = (raw.length / 1048576).toFixed(1)
           const limit = (maxRequestBytes / 1048576).toFixed(1)
-          log(`rejected oversized request for ${event.sessionID}: ${raw.length} bytes (limit ${maxRequestBytes})`)
+          log(
+            `rejected oversized ${event.kind} request for ${event.sessionID}: ` +
+              `${raw.length} bytes ≈ ${estTokens} tokens (limit ${maxRequestBytes} bytes)`,
+          )
           throw new Error(
-            `Request is ${mib} MiB, above the ${limit} MiB guard for this 256K model. ` +
+            `Request is ${mib} MiB (≈ ${estTokens} tokens), above the ${limit} MiB guard for this 256K model. ` +
               `Do not @-attach datasets, notebooks, or large logs; sample them with head/jq/python ` +
               `and resend only the needed slice.`,
           )
         }
+
+        // Compaction: guard only. Do not apply the reasoning policy to a
+        // summarisation request.
+        if (!isPrimary) return
 
         let body: Record<string, unknown>
         try {
@@ -255,7 +289,7 @@ export const definition = {
 
         // Gate 1: a correctly classified FAST turn never produces a tool
         // result. If one appears, the classification was wrong by definition.
-        if (policy.mode === "FAST" && hasToolResult(messages)) {
+        if (policy.mode === "FAST" && hasToolResultInTurn(messages)) {
           policy = policyForMode("NORMAL")
           policies.set(event.sessionID, policy)
           log(`upgrade FAST -> NORMAL for ${event.sessionID}: tool result detected`)
@@ -264,7 +298,7 @@ export const definition = {
         // Gate 2: routine work resolves in 2-3 rounds. Still looping at T
         // means the task is deeper than NORMAL assumed.
         if (policy.mode === "NORMAL") {
-          const rounds = countToolRounds(messages)
+          const rounds = countToolRoundsInTurn(messages)
           if (rounds >= toolRounds) {
             policy = policyForMode("DEEP")
             policies.set(event.sessionID, policy)
@@ -295,14 +329,15 @@ export const definition = {
         headers.delete("content-length")
         headers.delete("transfer-encoding")
         const url = event.request.url
+        const originalSignal = event.request.signal
         event.request = new Request(url, {
           method: event.request.method,
           headers,
           body: JSON.stringify(body),
-          signal: event.request.signal,
+          signal: originalSignal,
         })
 
-        requests.set(event.sessionID, {
+        const state: RequestState = {
           sessionID: event.sessionID,
           modelID: event.model.id,
           mode: policy.mode,
@@ -311,7 +346,20 @@ export const definition = {
           auth: authHeaders(headers),
           ended: false,
           reasoning: false,
-        })
+          origin: new URL(url).origin,
+          startedAt: Date.now(),
+          finished: false,
+        }
+        requests.set(event.sessionID, state)
+
+        if (abortGraceMs > 0 && originalSignal) {
+          const onAbort = () => {
+            if (state.finished) return
+            void watchSlotRelease(state, abortGraceMs, restartCmd)
+          }
+          if (originalSignal.aborted) onAbort()
+          else originalSignal.addEventListener("abort", onAbort, { once: true })
+        }
       },
       scope,
     )
@@ -329,7 +377,7 @@ export const definition = {
           return
         }
 
-        tap(event.response, state, endReasoning)
+        event.response = observe(event.response, state, endReasoning)
       },
       scope,
     )
@@ -445,43 +493,113 @@ function logTool(trigger: ToolTrigger, sessionID: string): void {
   log(`repeated tool call ${trigger.tool} x${trigger.count} in ${sessionID}: ${trigger.detail}`)
 }
 
-/** Read a copy of the SSE stream; the original response reaches OpenCode untouched. */
-function tap(
+/**
+ * Observe the SSE stream in-line. Bytes are forwarded unchanged and the same chunk is
+ * parsed on the side. Unlike response.clone(), a cancel from the consumer travels back
+ * through the pipe to the socket, so llama.cpp sees the disconnect and frees its slot.
+ * Parsing problems are swallowed: observing must never break the stream.
+ */
+function observe(
   response: Response,
   state: RequestState,
   onTrigger: (state: RequestState, trigger: LoopTrigger) => void,
-): void {
-  const copy = response.clone()
-  const body = copy.body
-  if (!body) return
+): Response {
+  const source = response.body
+  if (!source) return response
 
-  void (async () => {
-    const reader = body.getReader()
-    const decoder = new TextDecoder()
-    let buffer = ""
+  const decoder = new TextDecoder()
+  let buffer = ""
+
+  const drain = (final: boolean): void => {
+    let newline = buffer.indexOf("\n")
+    while (newline >= 0) {
+      const line = buffer.slice(0, newline).replace(/\r$/, "")
+      buffer = buffer.slice(newline + 1)
+      if (line) ingest(line, state, onTrigger)
+      newline = buffer.indexOf("\n")
+    }
+    if (final && buffer) {
+      ingest(buffer.replace(/\r$/, ""), state, onTrigger)
+      buffer = ""
+    }
+  }
+
+  const watcher = new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      controller.enqueue(chunk)
+      try {
+        buffer += decoder.decode(chunk, { stream: true })
+        drain(false)
+      } catch {
+        // never break the stream
+      }
+    },
+    flush() {
+      state.finished = true
+      try {
+        buffer += decoder.decode()
+        drain(true)
+      } catch {
+        // never break the stream
+      }
+    },
+    cancel() {
+      // The consumer aborted; the abort watchdog (not this callback) reports slot release.
+    },
+  })
+
+  return new Response(source.pipeThrough(watcher), {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  })
+}
+
+/**
+ * After an abort, check that llama.cpp really released the slot. llama.cpp frees a slot
+ * when the HTTP connection closes; if the log below shows "still busy", the build (or a
+ * proxy) is not honouring disconnects and only a restart will stop the prefill.
+ * Only logs by default. With a single slot and a configured restart command it can recover.
+ */
+async function watchSlotRelease(state: RequestState, graceMs: number, restartCmd: string): Promise<void> {
+  const began = Date.now()
+  const slotsURL = `${state.origin}/slots`
+  let lastCount = -1
+  for (;;) {
+    let busy = -1
     try {
-      for (;;) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        let newline = buffer.indexOf("\n")
-        while (newline >= 0) {
-          const line = buffer.slice(0, newline).replace(/\r$/, "")
-          buffer = buffer.slice(newline + 1)
-          if (line) ingest(line, state, onTrigger)
-          newline = buffer.indexOf("\n")
+      const response = await fetch(slotsURL, { signal: AbortSignal.timeout(2000) })
+      const slots: unknown = await response.json()
+      if (Array.isArray(slots)) {
+        lastCount = slots.length
+        busy = 0
+        for (const slot of slots) {
+          if (isRecord(slot) && slot.is_processing === true) busy += 1
         }
       }
     } catch {
-      // The session was interrupted or the server closed the stream.
-    } finally {
-      try {
-        reader.releaseLock()
-      } catch {
-        // already released
-      }
+      busy = -1
     }
-  })()
+    if (busy === 0) {
+      log(`abort: slot released ${((Date.now() - began) / 1000).toFixed(1)}s after interrupt for ${state.sessionID}`)
+      return
+    }
+    if (Date.now() - began >= graceMs) {
+      log(
+        `abort: slot STILL BUSY ${(graceMs / 1000).toFixed(0)}s after interrupt for ${state.sessionID} ` +
+          `(slots=${lastCount}); llama.cpp is not releasing on disconnect`,
+      )
+      if (restartCmd && lastCount === 1) {
+        log(`abort: running ADAPTIVE_REASONING_ABORT_RESTART_CMD`)
+        exec(restartCmd, { timeout: 180_000 }, (error) => {
+          if (error) log(`abort: restart command failed: ${String(error)}`)
+          else log(`abort: restart command finished`)
+        })
+      }
+      return
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1000))
+  }
 }
 
 function ingest(

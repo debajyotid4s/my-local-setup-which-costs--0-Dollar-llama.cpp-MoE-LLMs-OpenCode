@@ -47,6 +47,8 @@ export interface SessionState {
   compacting: boolean
   failures: number
   retryAt: number
+  /** True while promptTokens exceeds the window: compaction cannot help. */
+  overWindow: boolean
 }
 
 export interface EventLike {
@@ -107,6 +109,7 @@ function newSession(id: string, now: number): SessionState {
     compacting: false,
     failures: 0,
     retryAt: 0,
+    overWindow: false,
   }
 }
 
@@ -295,6 +298,7 @@ export class CompactionScheduler {
         s.failures = 0
         s.lastFinish = null
         s.promptTokens = 0
+        s.overWindow = false
         s.idle = true
         this.releaseActive(id)
         s.lastActivityAt = now
@@ -348,13 +352,28 @@ export class CompactionScheduler {
       const limit = s.limit || this.options.contextLimit
       const threshold = limit * this.options.thresholdRatio
       const tokens = s.promptTokens
-      if (tokens <= 0) continue
+      if (tokens <= 0) {
+        // A completed compaction reset promptTokens; clear the over-window flag.
+        if (s.overWindow) s.overWindow = false
+        continue
+      }
+
+      // Over-window: the compaction summary request itself would exceed the
+      // context window, so it can never succeed. Retrying forever would wedge
+      // the session behind an impossible request. Skip until the token count
+      // drops back under the limit (a /new, a manual compaction, or a revert).
+      if (tokens > limit) {
+        if (!s.overWindow) s.overWindow = true
+        continue
+      }
+      if (s.overWindow) s.overWindow = false
 
       if (tokens >= threshold) {
         s.pending = true
         if (s.requested) continue
         if (s.retryAt && now < s.retryAt) continue
-        // Failures retry forever with a capped backoff.
+        // Failures retry with a capped backoff; over-window sessions are
+        // skipped above, so this can no longer spin forever.
         return s.id
       }
 

@@ -63,6 +63,7 @@ export const definition = {
     })
 
     const limits = new Map<string, number>()
+    const overWindowLogged = new Set<string>()
     let pumping = false
     let stopped = false
 
@@ -99,6 +100,20 @@ export const definition = {
       pumping = true
       try {
         const sessionID = scheduler.tick()
+        // Sessions whose prompt is larger than the window cannot be compacted;
+        // report each once so the state is visible instead of silent.
+        for (const s of scheduler.sessions.values()) {
+          if (s.overWindow && !overWindowLogged.has(s.id)) {
+            overWindowLogged.add(s.id)
+            console.log(
+              `[deferred-compaction] ${s.id} is over-window ` +
+                `(${s.promptTokens} > ${s.limit || "default"} tokens); ` +
+                `skipping compaction until the context drops back under the limit`,
+            )
+          } else if (!s.overWindow && overWindowLogged.has(s.id)) {
+            overWindowLogged.delete(s.id)
+          }
+        }
         if (!sessionID) return
         scheduler.markRequested(sessionID)
         try {
