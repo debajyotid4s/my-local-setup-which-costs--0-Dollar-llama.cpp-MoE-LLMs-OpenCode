@@ -1,4 +1,3 @@
-*.test.ts
 .playwright-mcp/
 .agent/
 *.log

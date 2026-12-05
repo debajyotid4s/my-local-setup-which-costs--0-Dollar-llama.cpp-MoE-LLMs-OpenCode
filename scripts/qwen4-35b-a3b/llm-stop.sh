@@ -29,7 +29,9 @@ else
   echo "Force-killing llama-server..."
 fi
 
-PIDS=$(ss -tlnp "sport = :$PORT" 2>/dev/null | grep -oP 'pid=\K[0-9]+' | sort -u)
+# When nothing listens on the port, grep exits 1 and pipefail would kill the
+# script here (before the friendly "not found" branch below).
+PIDS=$(ss -tlnp "sport = :$PORT" 2>/dev/null | grep -oP 'pid=\K[0-9]+' | sort -u || true)
 
 if [[ -z "$PIDS" ]]; then
   # Fallback: try by process name

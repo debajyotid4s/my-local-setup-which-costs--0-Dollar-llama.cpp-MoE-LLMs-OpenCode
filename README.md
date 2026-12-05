@@ -112,11 +112,10 @@ cd ~/code/myproject
 opencode
 ```
 
-Stop cleanly when done:
+Stop cleanly when done (from any terminal):
 
 ```bash
-cd homelab-agentic
-./scripts/qwen4-35b-a3b/llm-stop.sh
+wakeupdas stop
 pgrep -af llama-server        # no output means no orphan
 ```
 
@@ -169,9 +168,9 @@ and systemd units are only reported). `--keep-auth` leaves OpenCode's provider l
 once you are sure. Quit OpenCode first (the script refuses otherwise); it stops llama-server itself.
 
 Then install: `01-install-deps.sh` (skip if already done), `02-build-llama-cpp.sh` (needed after `--llama all`; a fresh
-clone also gives a current build), skip `03` while the GGUF is at `~/models/qwen4/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`,
+clone also gives a current build), skip `03` while the GGUF is at `~/models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`,
 `04-install-opencode-config.sh`, `06-install-docker-isolation.sh` if you use the isolated runner, `05-init-project.sh <project>`
-per project, then `llm-up.sh`. `opencode --version` must be 2.x.
+per project, then `wakeupdas up`. `opencode --version` must be 2.x.
 
 ## Working loop (project tasks, model scripts)
 
@@ -310,7 +309,7 @@ Two separate uses:
 | ESC does not stop a prompt | See Interrupting a turn: Esc, pause, Esc; `/stop`; `scripts/llm-cancel.sh`; restart. `scripts/diagnose-cancel.sh` tells which layer fails |
 | Request dies after ~5 min | `headerTimeout` and `chunkTimeout` must be `false` |
 | Tool calls arrive as text | Ensure `--jinja`; re-download the GGUF |
-| Port 8080 busy | `llm-stop.sh`, or set `LLM_PORT` and update `baseURL` |
+| Port 8080 busy | `wakeupdas stop`, or set `LLM_PORT` and update `baseURL` |
 | `apt-get update` fails on a third-party repo | `01` warns and continues; fix or remove that repo if install still fails |
 | Config ignored | `opencode --version` must be 2.x |
 | No policy log lines | Check `~/.local/share/opencode/adaptive-reasoning.log`; reload plugins |
