@@ -79,3 +79,6 @@ download script, `opencode.json` limits, 2 MiB guard, docs. Not yet verified on 
 - [ ] sampling live: thinking temp 1.0; non-thinking 0.7/0.8 + presence_penalty 1.5
 - [ ] VRAM/RAM at 512K: KV ≈ 2.81 GiB (Q4_0), `LLM_NCMOE=24` placement tuned, free VRAM ≥ 400 MiB idle
 - [ ] a long session compacts at 393,216 without the 2 MiB guard rejecting the summary request
+- [ ] `wakeupdas check` fully green after `wakeupdas install` (rebuild >= b12969, config redeployed)
+- [ ] `wakeupdas up` live E2E: connected summary shows model id + ctx 524288 + `✓ wired`,
+      simple logs on screen, `wakeupdas stop` from a second terminal shuts down cleanly

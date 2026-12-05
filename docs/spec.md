@@ -48,6 +48,8 @@ Agentic_Setup/
 │       ├── decision-gate/         ← Phase 5 (opt-in)
 │       │   ├── index.ts  decision-gate.ts  decision-gate.test.ts  README.md
 │       └── session-control/       ← Phase 5 (opt-in): /stop
+├── tools/
+│   └── wakeupdas/                     one-command CLI (Go; wraps scripts/)
 └── scripts/
     ├── 00-clean-old-setup.sh
     ├── 01-install-deps.sh
@@ -89,6 +91,7 @@ Final decisions. Phase 4 evaluation (ADR-013/014/015) named three further needs;
 | `decision-gate` plugin | Add — Phase 5 (opt-in) | Ask protocol, read-before-edit ledger |
 | `session-control` plugin | Add — Phase 5 (opt-in) | `/stop` command |
 | `/plan`, `/verify` commands | Add — Phase 6 | Plan ledger, definition-of-done checks |
+| `wakeupdas` CLI (Go) | Add — ADR-019 | One command: preflight, auto-fix, wake the LLM, simple logs, stop |
 | Git | Use | Recovery and change tracking |
 | Docker | Use | Isolated execution for untrusted code |
 | Context7 MCP | Keep — Phase 3 | Current library documentation |

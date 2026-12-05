@@ -178,3 +178,68 @@ Consequence: config-side migration is complete and offline-tested (51/51 plugin 
 unverified on hardware — see the Qwen4 pending checklist in setup-phases.md (template
 `thinking_budget_tokens` support, actual KV/RSS sizes, NCMOE fit). Historical ADRs keep their
 Ornith-era numbers.
+
+## ADR-019 — wakeupdas: a Go CLI that wraps the setup scripts
+
+Setting up or re-verifying this stack meant running six numbered scripts in order and watching for
+silent failures: a llama.cpp build too old for the model, a truncated GGUF shard, a
+`~/.config/opencode` deployed from an older revision. Decision: add `tools/wakeupdas`
+(working name `llmctl`, renamed when the daily verb became `up`), a dependency-free Go CLI
+(stdlib only, installed to `~/.local/bin`, no external installs) whose verbs wrap the existing
+scripts — the scripts stay the single source of truth for launch flags and policy (chosen
+design: wrap, not replace):
+
+- bare `wakeupdas` — prints the subcommand menu, exit 0 (the entry point for the daily flow).
+- `check` — preflight: repo root, both GGUF shards (presence + size), llama-server build
+  >= b12969 with Qwen4 flags, GPU, runtime deps (hf/jq/curl/python3), build deps (git/cmake/go,
+  WARN-only), opencode 2.x, deployed config vs repo (mirrors 04's install list), port/health.
+  PASS/FAIL/WARN per line, `--json`, exit 1 on required failure.
+- `install` — runs only the scripts whose checks failed, in README order (01 -> 02 -> 03 -> 04),
+  prints `keep` for satisfied steps (matching requirements are never touched), then re-runs
+  `check` so the end state is observed, not assumed.
+- `up` — the daily command: preflight, auto-fix (same shared step logic as `install`), then
+  starts `qwen4-35b-a3b/llm-up.sh` and streams **simple logs** — only lines matching
+  error/warn/failed/oom reach the terminal; the full stream goes to `~/llm-server.log`
+  (the Go process owns the log file; the script's tee is disabled via env). On `/health=200`
+  it prints a connected summary: model id, context size, and a wiring verdict
+  (`wiringStatus`) proving the deployed `opencode.json` baseURL port and model id match the
+  live server. `--raw` bypasses the filter. Signals are handled by wakeupdas (own process
+  group, forwarded to the child), so Ctrl+C and `stop` both shut down cleanly.
+- `stop` — delegates to `llm-stop.sh`, runnable from any other terminal; `status` shows
+  /health, model id, context, wiring, llama.cpp version, VRAM.
+
+Root discovery: `WAKEUPDAS_ROOT`, walk up from cwd, then the compile-time source location.
+Build: `cd tools/wakeupdas && go build -o wakeupdas . && install wakeupdas ~/.local/bin/`
+(Go >= 1.24, no module dependencies).
+Consequence: setup failures became named FAIL lines with a fix command. The first live run
+caught build 12298 < 12969 and six drifted deployed config files in one pass; running
+`install` then exposed the CUDA issue recorded in ADR-020. Verified by
+`cd tools/wakeupdas && go test ./...` (10 tests) plus the live run.
+
+## ADR-020 — Build prefers an installed CUDA 12.x for sm_70 and refreshes stale CMake caches
+
+`02-build-llama-cpp.sh` took nvcc from PATH. This machine has CUDA 13.5 as `/usr/local/cuda`
+first on PATH with CUDA 12.9 installed alongside it; CUDA 13 dropped offline Volta (sm_70)
+compilation, so the build died at configure time. Forcing 12.9 via `CUDACXX` then failed at
+compile time too: CMake's cache still pinned `CMAKE_CUDA_COMPILER` to the 13.5 nvcc
+(`nvcc fatal: Unsupported gpu architecture 'compute_70'`).
+Decision: when `ARCH=70` and the PATH nvcc is not CUDA 12, `02` searches
+`/usr/local/cuda-12*/bin/nvcc` and automatically prefers a real 12.x (warning when it
+redirects); the final guard still dies if no 12.x exists anywhere. Before configuring, the
+script compares the cache's `CMAKE_CUDA_COMPILER` (readlink-resolved) against the chosen nvcc;
+on mismatch it reconfigures with `cmake --fresh` (CMake >= 3.24; otherwise it deletes
+`CMakeCache.txt`) so the compiler change actually takes effect. The deprecated
+`-DLLAMA_CURL=ON` flag was dropped (upstream ignores it now).
+Consequence: the build is self-healing on multi-CUDA hosts; the old silent failure mode
+(configure succeeds, compile dies deep in ggml-cuda) is now a warning plus one fresh configure.
+
+Addendum (same day, found by the first realtime `wakeupdas up`): compiling with 12.9 was not
+enough. CMake resolved the *toolkit* separately (`CUDAToolkit_NVCC_EXECUTABLE` =
+`/usr/local/cuda/bin/nvcc`, i.e. 13.5), so `libggml-cuda.so` linked `libcublas.so.13`/
+`libcudart.so.13` with a RUNPATH into cuda-13.5 while the cubins were built for sm_70 by
+nvcc 12.9. The model loaded, then the first decode aborted in `cublasCreate_v2`
+("the function requires an architectural feature absent from the device") — CUDA 13 has no
+Volta code. Decision: `02` now derives `CUDA_ROOT` from the chosen nvcc, exports and passes
+`-DCUDAToolkit_ROOT="$CUDA_ROOT"` so compile and link use one toolkit, and the stale-cache
+check also compares `CUDAToolkit_NVCC_EXECUTABLE` against the chosen nvcc (a mismatch forces
+the same `--fresh` reconfigure). Verified by rebuilding and re-running the live inference.

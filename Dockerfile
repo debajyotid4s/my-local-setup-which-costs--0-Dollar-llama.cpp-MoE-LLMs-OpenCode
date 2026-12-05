@@ -46,7 +46,6 @@ RUN cd /llama.cpp && \
       -DCMAKE_CUDA_ARCHITECTURES=${CMAKE_CUDA_ARCHITECTURES} \
       -DGGML_CUDA_FORCE_MMQ=ON \
       -DGGML_CUDA_FA_QUANTS="q4_0-q4_0;q8_0-q8_0" \
-      -DLLAMA_CURL=ON \
       -DCMAKE_BUILD_TYPE=Release && \
     cmake --build build -j$(nproc) --target llama-server && \
     cp build/bin/llama-server /usr/local/bin/llama-server

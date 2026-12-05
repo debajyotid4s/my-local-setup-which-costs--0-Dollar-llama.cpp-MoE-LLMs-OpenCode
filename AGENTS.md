@@ -25,6 +25,8 @@ with an adaptive-reasoning controller and file-based memory. The full design is 
 ./scripts/06-install-docker-isolation.sh       # optional, prompts for sudo
 ./scripts/qwen4-35b-a3b/llm-up.sh         # start, dedicated terminal
 ./scripts/qwen4-35b-a3b/llm-stop.sh       # never Ctrl+C
+cd tools/wakeupdas && go build -o wakeupdas . && install wakeupdas ~/.local/bin/
+./tools/wakeupdas/wakeupdas check        # preflight; wakeupdas install to fix
 ```
 
 Every launcher knob is an env var; see the README table. `02` detects the GPU compute capability
@@ -55,6 +57,7 @@ npx -y tsx reasoning-loop-guard.test.ts
 npx -y tsx adaptive-reasoning.test.ts
 cd ../deliberate && npx -y tsx deliberate.test.ts
 cd ../decision-gate && npx -y tsx decision-gate.test.ts
+cd ../../tools/wakeupdas && go test ./...
 ```
 
 `deferred-compaction` tests are documented in its README. After a design change, update

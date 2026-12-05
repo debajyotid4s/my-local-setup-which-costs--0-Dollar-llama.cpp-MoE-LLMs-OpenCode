@@ -54,13 +54,47 @@ Optional, for running untrusted code:
 ./scripts/06-install-docker-isolation.sh      # one-time; prompts for sudo
 ```
 
-## Daily use
+## wakeupdas — one command for the whole loop
 
-Start the server in its own terminal. Do not Ctrl+C it.
+`tools/wakeupdas` is a small Go CLI (stdlib only, no external installs) that wraps
+the scripts above — the scripts stay the single source of truth for flags and policy.
 
 ```bash
-cd homelab-agentic
-./scripts/qwen4-35b-a3b/llm-up.sh 2>&1 | tee -a ~/llm-server.log
+cd tools/wakeupdas && go build -o wakeupdas . && install wakeupdas ~/.local/bin/
+
+wakeupdas             # show the subcommand menu
+wakeupdas up          # auto-check → auto-fix what's missing → wake the LLM
+                      # simple logs on screen (errors/warnings only); full log
+                      # in ~/llm-server.log; prints model, context, OpenCode wiring
+wakeupdas stop        # graceful stop — run in any other terminal
+wakeupdas status      # health, model, context, OpenCode wiring, VRAM
+wakeupdas check       # preflight only: model shards, llama.cpp >= b12969, GPU,
+                      # deps, deployed config vs repo, port. --json; exit 1 on fail
+wakeupdas install     # run only the steps whose checks failed (01 -> 04), re-check
+```
+
+Daily flow — two terminals, nothing else:
+
+```bash
+terminal 1:  wakeupdas up       # loads the model, then stays quiet (simple logs)
+terminal 2:  wakeupdas stop     # when you are done
+```
+
+`up` keeps everything that already matches (a complete model, an in-sync config,
+an up-to-date build are never touched) and installs only what failed, then shows
+a connected summary: model id, context size, and whether the deployed OpenCode
+config actually points at this server (`✓ wired`).
+
+It catches what used to fail late: a llama.cpp build without Qwen4 support,
+missing or truncated GGUF shards, a `~/.config/opencode` deployed from an older
+revision, CUDA 13 on PATH when sm_70 needs 12.x, a port held by another process.
+
+## Daily use
+
+Wake the model (its own terminal):
+
+```bash
+wakeupdas up
 ```
 
 Check it before opening the agent:
@@ -238,6 +272,8 @@ raise `LLM_CACHE_RAM` only if host RAM allows. Resource safety: if the host rebo
 │       ├── deliberate/            parallel multi-path reasoning tool
 │       ├── decision-gate/         ask protocol + read-before-edit ledger
 │       └── session-control/       /stop
+├── tools/
+│   └── wakeupdas/                  one-command CLI (Go): check, auto-fix, up, stop
 └── scripts/
     ├── 00-clean-old-setup.sh
     ├── 01-install-deps.sh
@@ -288,6 +324,7 @@ npx -y tsx reasoning-loop-guard.test.ts
 npx -y tsx adaptive-reasoning.test.ts
 cd ../deliberate && npx -y tsx deliberate.test.ts
 cd ../decision-gate && npx -y tsx decision-gate.test.ts
+cd ../../tools/wakeupdas && go test ./...
 ```
 
 `deferred-compaction` has its own tests in its README. Record design changes in
