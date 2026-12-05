@@ -1,6 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "v100/ornith-1.5-35b-a3b-iq4-xs",
+  "model": "v100/qwen4-35b-a3b-ud-iq4-xs",
   "instructions": [
     ".agent/HANDOFF.md"
   ],
@@ -373,8 +373,8 @@
         "chunkTimeout": false
       },
       "models": {
-        "ornith-1.5-35b-a3b-iq4-xs": {
-          "name": "Ornith-1.5 35B-A3B (IQ4_XS, 256K)",
+        "qwen4-35b-a3b-ud-iq4-xs": {
+          "name": "Qwen4-35B-A3B (UD-IQ4_XS, 512K)",
           "capabilities": {
             "tools": true,
             "reasoning": {
@@ -390,9 +390,9 @@
             ]
           },
           "limit": {
-            "context": 262144,
-            "input": 229376,
-            "output": 32768
+            "context": 524288,
+            "input": 458752,
+            "output": 65536
           }
         }
       }

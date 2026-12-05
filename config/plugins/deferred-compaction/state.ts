@@ -76,7 +76,7 @@ export const DEFAULTS: Omit<SchedulerOptions, "providerID"> = {
   maxBackoffSteps: 3,
   requestTimeoutMs: 5 * 60 * 1000,
   compactionTimeoutMs: 30 * 60 * 1000,
-  contextLimit: 262144,
+  contextLimit: 524288,
 }
 
 // llama.cpp reports uncached prompt tokens in `input` and the reused prefix in

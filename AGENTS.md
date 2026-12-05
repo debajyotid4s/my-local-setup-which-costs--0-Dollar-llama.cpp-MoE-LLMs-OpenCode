@@ -23,8 +23,8 @@ with an adaptive-reasoning controller and file-based memory. The full design is 
 ./scripts/04-install-opencode-config.sh
 ./scripts/05-init-project.sh /path/to/project
 ./scripts/06-install-docker-isolation.sh       # optional, prompts for sudo
-./scripts/ornith-1.5-35b-a3b/llm-up.sh         # start, dedicated terminal
-./scripts/ornith-1.5-35b-a3b/llm-stop.sh       # never Ctrl+C
+./scripts/qwen4-35b-a3b/llm-up.sh         # start, dedicated terminal
+./scripts/qwen4-35b-a3b/llm-stop.sh       # never Ctrl+C
 ```
 
 Every launcher knob is an env var; see the README table. `02` detects the GPU compute capability

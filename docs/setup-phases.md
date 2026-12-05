@@ -64,3 +64,18 @@ until Phase 4 names a need.
 - [ ] `/verify` quotes real command output per check; a check it did not run is reported NOT MET
 - [ ] a model script gets `--smoke` (CPU, 2 steps, checkpoint round-trip) and it passes
 - [ ] note which steps the model skipped or ignored; that list decides what, if anything, needs mechanical enforcement
+
+## Qwen4-35B-A3B migration (2026-12-05; config done, live verification pending — models downloading)
+
+Config-side changes are in place per ADR-018: launcher (512K/Q4_0/Engram), build flags,
+download script, `opencode.json` limits, 2 MiB guard, docs. Not yet verified on the machine:
+
+- [ ] llama.cpp ≥ b12969 builds with `-DGGML_CUDA_FORCE_MMQ=ON` and `-DGGML_CUDA_FA_QUANTS="q4_0-q4_0;q8_0-q8_0"`
+- [ ] `03-download-model.sh` fetches both shards (shard 1 ≈ 20.5 GB, shard 2 ≈ 11.5 GB)
+- [ ] `llm-up.sh` starts; `/health` ok; Engram stays off VRAM (`--lazy-mode on -ot per_layer_token_embd=CPU`)
+- [ ] `slots[0].n_ctx=524288`, `limit.context/input/output = 524288/458752/65536`, compaction at 393,216
+- [ ] `v100/qwen4-35b-a3b-ud-iq4-xs` resolves in OpenCode and matches `--alias`
+- [ ] Qwen4 template honours `enable_thinking`; check whether `thinking_budget_tokens` is honoured (otherwise budgets are cosmetic — record in `docs/decisions.md`)
+- [ ] sampling live: thinking temp 1.0; non-thinking 0.7/0.8 + presence_penalty 1.5
+- [ ] VRAM/RAM at 512K: KV ≈ 2.81 GiB (Q4_0), `LLM_NCMOE=24` placement tuned, free VRAM ≥ 400 MiB idle
+- [ ] a long session compacts at 393,216 without the 2 MiB guard rejecting the summary request

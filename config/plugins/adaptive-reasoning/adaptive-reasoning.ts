@@ -27,7 +27,7 @@
 //   ADAPTIVE_REASONING_TOOL_ROUNDS    NORMAL -> DEEP tool rounds (default: 4)
 //   ADAPTIVE_REASONING_DISABLE=1      load the plugin but register nothing
 //   ADAPTIVE_REASONING_MAX_REQUEST_BYTES  reject primary or compaction requests above
-//                                     this size (default: 1048576, 1 MiB)
+//                                     this size (default: 2097152, 2 MiB)
 //   ADAPTIVE_REASONING_LOG            decision log path (default:
 //                                     ~/.local/share/opencode/adaptive-reasoning.log)
 //   ADAPTIVE_REASONING_ABORT_GRACE_MS  how long to wait for llama.cpp to release the slot
@@ -188,7 +188,7 @@ export const definition = {
     const defaultMode = parseMode(process.env.ADAPTIVE_REASONING_DEFAULT_MODE)
     const toolRepeat = positiveInt(process.env.ADAPTIVE_REASONING_TOOL_REPEAT, 3)
     const toolRounds = positiveInt(process.env.ADAPTIVE_REASONING_TOOL_ROUNDS, 4)
-    const maxRequestBytes = positiveInt(process.env.ADAPTIVE_REASONING_MAX_REQUEST_BYTES, 1024 * 1024)
+    const maxRequestBytes = positiveInt(process.env.ADAPTIVE_REASONING_MAX_REQUEST_BYTES, 2 * 1024 * 1024)
     const graceRaw = Number(process.env.ADAPTIVE_REASONING_ABORT_GRACE_MS)
     const abortGraceMs = Number.isFinite(graceRaw) && graceRaw >= 0 ? Math.floor(graceRaw) : 15_000
     const restartCmd = process.env.ADAPTIVE_REASONING_ABORT_RESTART_CMD || ""
@@ -266,7 +266,7 @@ export const definition = {
               `${raw.length} bytes ≈ ${estTokens} tokens (limit ${maxRequestBytes} bytes)`,
           )
           throw new Error(
-            `Request is ${mib} MiB (≈ ${estTokens} tokens), above the ${limit} MiB guard for this 256K model. ` +
+            `Request is ${mib} MiB (≈ ${estTokens} tokens), above the ${limit} MiB guard for this model. ` +
               `Do not @-attach datasets, notebooks, or large logs; sample them with head/jq/python ` +
               `and resend only the needed slice.`,
           )

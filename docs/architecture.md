@@ -6,7 +6,7 @@ implementation diverges from the spec.
 ## Purpose
 
 A single-GPU workstation runs one local model and one agent orchestrator. OpenCode owns all
-tool execution; llama.cpp serves Ornith-1.5-35B-A3B IQ4_XS; the adaptive-reasoning plugin
+tool execution; llama.cpp serves Qwen4-35B-A3B UD-IQ4_XS; the adaptive-reasoning plugin
 decides how much reasoning each request gets. Memory is files. Nothing is added outside the
 stack table until Phase 4 evaluation names a need.
 
@@ -14,7 +14,7 @@ stack table until Phase 4 evaluation names a need.
 
 | Component | Role |
 |---|---|
-| Ornith-1.5-35B-A3B IQ4_XS | Only inference model |
+| Qwen4-35B-A3B UD-IQ4_XS | Only inference model |
 | llama.cpp (b12375+) | Server, `--parallel 1`, `--no-context-shift`, `--jinja` |
 | OpenCode v2 | Session orchestration, tools, plugins |
 | deferred-compaction | Safe-point context compaction at 75% |

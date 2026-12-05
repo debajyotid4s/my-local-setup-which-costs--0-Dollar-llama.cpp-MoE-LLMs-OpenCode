@@ -41,7 +41,7 @@ export interface Options {
 
 export const DEFAULTS: Options = {
   baseURL: "http://127.0.0.1:8080/v1",
-  model: "ornith-1.5-35b-a3b-iq4-xs",
+  model: "qwen4-35b-a3b-ud-iq4-xs",
   maxPaths: 5,
   budgetNormal: 4096,
   budgetDeep: 10240,

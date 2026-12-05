@@ -156,3 +156,25 @@ so it rejects requests that would exceed the window while allowing legitimate ne
 at the 196,608-token threshold is ~672 KiB). The rejection message now states the estimated token count.
 Consequence: an oversized compaction request is rejected with a clear message instead of failing cryptically
 at the server; `ADAPTIVE_REASONING_MAX_REQUEST_BYTES` remains the tuning knob.
+
+## ADR-018 — Migrate to Qwen4-35B-A3B; default window 512K
+
+Ornith-1.5-35B-A3B (256K) is replaced by Qwen4-35B-A3B UD-IQ4_XS: native 1,048,576 tokens, two
+GGUF shards (20.5 GB main + 11.5 GB Engram/PLE table), hybrid layout where only the 10 QSA layers
+keep a growing KV cache (Q4_0 ~5,760 bytes/token -> 512K ~2.81 GiB; Q8_0 would be ~5.31 GiB).
+Decision: default operating point 512K — `LLM_CTX=524288`, OpenCode limits 524288/458752/65536,
+deferred compaction at 393,216 (75%); launcher validation ceiling raised to the native 1,048,576.
+K/V defaults Q8_0 -> Q4_0 (build compiles q4_0/q8_0 FA kernels plus MMQ for SM70), `LLM_NCMOE`
+18 -> 24, thinking temp 0.6 -> 1.0 with non-thinking gaining presence_penalty 1.5 (Qwen4 model
+card). The Engram table is pinned CPU-side and read lazily (`--lazy-mode on
+-ot per_layer_token_embd=CPU`; disable with `LLM_ENGRAM=0`). llama.cpp must be >= b12969
+(PR #33626); the Dockerfile pins b12973. The adaptive-reasoning guard default rises 1 MiB -> 2 MiB
+so the compaction request at ~393K tokens (~1.5 MiB at 4 bytes/token) is not rejected — the guard
+exists to stop requests that cannot fit the window, not to block a legitimate summary (follow-on to
+ADR-017). The launcher moved from `scripts/ornith-1.5-35b-a3b/` to `scripts/qwen4-35b-a3b/`.
+ADR-009's "keep 256K" is superseded for the window only; its input-mitigation rules (@-attach ban,
+size guard) remain.
+Consequence: config-side migration is complete and offline-tested (51/51 plugin tests), but it is
+unverified on hardware — see the Qwen4 pending checklist in setup-phases.md (template
+`thinking_budget_tokens` support, actual KV/RSS sizes, NCMOE fit). Historical ADRs keep their
+Ornith-era numbers.

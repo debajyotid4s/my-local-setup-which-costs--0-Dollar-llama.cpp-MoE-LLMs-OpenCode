@@ -1,63 +1,67 @@
 #!/usr/bin/env bash
-# Launch Ornith-1.5-35B-A3B-IQ4_XS with llama.cpp on:
+# Launch Qwen4-35B-A3B UD-IQ4_XS with llama.cpp on:
 #   NVIDIA Tesla V100 16 GB VRAM + 16 GB system RAM
-# Target: one agent session, 256K context, deferred compaction at 75% (~197K tokens).
+# Target: one agent session, 512K context (524288), deferred compaction at 75% (~393K tokens).
 #
 # Hardware/runtime notes:
-# - This is a Qwen3.5-MoE model: 40 text layers, 256 routed experts,
-#   8 experts active/token, 30 linear-attention layers and 10 full-attention
-#   layers. The model advertises a native 262144-token context.
-# - IQ4_XS is about 19.28 GB on disk, so it cannot be fully resident in 16 GB
-#   VRAM. --n-cpu-moe keeps the first N layers' routed expert weights in RAM.
-# - Start at 18 CPU-MoE layers. This is a tuning point, NOT a guaranteed fit;
-#   check the startup log and both RAM/VRAM. For CUDA OOM, first try reducing
-#   MOE_CACHE_MIB (1024 -> 512) or raise NCMOE to 19/20 if host RAM has room.
-#   Lower NCMOE to 16/17 only if host RAM is pressured AND VRAM can absorb it.
-# - The full 256K Q8_0 KV cache for the 10 full-attention layers is roughly 2.7 GiB,
-#   excluding runtime buffers. Linear-attention recurrent state is additional
-#   but comparatively small. Batch buffers, MoE cache and mmproj also use VRAM.
-# - Keep mmap enabled (llama.cpp default). Do NOT use --mlock or a restrictive
-#   systemd MemoryMax on a 16 GB RAM machine. Swap is not a speed solution.
-# - V100 is compute capability 7.0. Build llama.cpp with CUDA Toolkit 12.9 or
-#   earlier and CMAKE_CUDA_ARCHITECTURES=70; CUDA 13.0 dropped offline support
-#   for Volta. Use a checkout containing llama.cpp commit 77e2db8 or newer: it
-#   adds the SM70 Flash-Attention config for Dk=256, DV=256 used by this model.
+# - Hybrid MoE: 40 layers (30 Gated DeltaNet + 10 QSA), 256 routed experts
+#   (top-8 + 1 shared), ~20.5B n-gram Engram/PLE table, 1 MTP layer.
+#   Native context 1,048,576 tokens. Only the 10 QSA layers keep a growing
+#   KV cache; the 30 DeltaNet layers hold fixed-size recurrent states.
+# - Two GGUF shards in one directory: main (~20.5 GB) + Engram table (~11.5 GB).
+#   --lazy-mode on -ot per_layer_token_embd=CPU keeps the table mmap'd from
+#   SSD on demand instead of flooding VRAM/RSS (LLM_ENGRAM=0 disables both).
+# - The main shard cannot be fully resident in 16 GB VRAM. --n-cpu-moe keeps
+#   the first N layers' routed expert weights in RAM. Start at 24 CPU-MoE
+#   layers (tuning point, NOT a guaranteed fit): for CUDA OOM raise NCMOE or
+#   lower MOE_CACHE_MIB (1024 -> 512); lower NCMOE only if RAM is pressured.
+# - KV cache on the 10 QSA layers: Q4_0 ~5,760 bytes/token -> 512K ~2.81 GiB
+#   (Q8_0 would be ~5.31 GiB). Q4_0 is the default; LLM_KV_K/LLM_KV_V override.
+# - Keep mmap enabled. Do NOT use --mlock or a restrictive systemd MemoryMax
+#   on a 16 GB RAM machine. Swap is not a speed solution.
+# - V100 is compute capability 7.0. Build with CUDA Toolkit 12.x (<= 12.9);
+#   CUDA 13.0 dropped offline support for Volta. llama.cpp must include Qwen4
+#   support (upstream PR #33626, first release b12969, 2026-12-03).
 #
-# Suggested build (run from a checkout updated to current upstream master):
+# Suggested build (checkout must be b12969 or newer for Qwen4):
 #   git -C "$HOME/llama.cpp" pull --ff-only
 #   cmake -S "$HOME/llama.cpp" -B "$HOME/llama.cpp/build" \
 #     -DGGML_CUDA=ON \
 #     -DCMAKE_CUDA_ARCHITECTURES=70 \
-#     -DGGML_CUDA_FA_QUANTS=q8_0-q8_0 \
+#     -DGGML_CUDA_FORCE_MMQ=ON \
+#     -DGGML_CUDA_FA_QUANTS="q4_0-q4_0;q8_0-q8_0" \
 #     -DLLAMA_BUILD_SERVER=ON
 #   cmake --build "$HOME/llama.cpp/build" --config Release \
 #     --target llama-server --parallel
 #
 # Examples:
 #   ./llm-up.sh
-#   LLM_NCMOE=19 ./llm-up.sh
-#   LLM_NCMOE=20 LLM_MOE_CACHE_MIB=512 ./llm-up.sh  # reduce VRAM on OOM
-#   LLM_NCMOE=16 ./llm-up.sh                       # only if RAM is tight and VRAM fits
+#   LLM_NCMOE=26 ./llm-up.sh
+#   LLM_NCMOE=28 LLM_MOE_CACHE_MIB=512 ./llm-up.sh  # reduce VRAM on OOM
+#   LLM_NCMOE=22 ./llm-up.sh                        # only if RAM is tight and VRAM fits
 #   LLM_CTX=65536 ./llm-up.sh    # smaller window; fits the prompt cache
 #   LLM_MOE_CACHE_MIB=0 ./llm-up.sh
-#   LLM_USE_MTP=1 ./llm-up.sh     # optional; consumes extra runtime/VRAM
-#   LLM_MMPROJ=/path/to/mmproj-Ornith-1.5-35B-A3B-f16.gguf ./llm-up.sh
+#   LLM_USE_MTP=1 ./llm-up.sh     # MTP speculative decoding (~1.3x decode)
+#   LLM_ENGRAM=0 ./llm-up.sh      # disable Engram CPU/lazy flags (debugging)
+#   LLM_MMPROJ=/path/to/mmproj-BF16.gguf ./llm-up.sh
 #   LLM_THINKING=0 ./llm-up.sh    # non-thinking mode; shifts sampling defaults
-#   LLM_PARALLEL=4 ./llm-up.sh    # parallel mode: 4 slots share ONE 256K KV pool (see README)
+#   LLM_PARALLEL=4 ./llm-up.sh    # parallel mode: 4 slots share ONE 512K KV pool (see README)
 #
 # Environment overrides:
 #   LLM_MODEL, LLM_SERVER, LLM_HOST, LLM_PORT
-#   LLM_CTX=262144, LLM_NCMOE=18, LLM_N_GPU_LAYERS=auto
+#   LLM_CTX=524288, LLM_NCMOE=24, LLM_N_GPU_LAYERS=auto
 #   LLM_FIT_TARGET=1536 (MiB per GPU), LLM_MOE_CACHE_MIB=1024
 #   LLM_CACHE_RAM=1536 (MiB), LLM_BATCH=2048, LLM_UBATCH=512
-#   LLM_KV_K=q8_0, LLM_KV_V=q8_0
+#   LLM_KV_K=q4_0, LLM_KV_V=q4_0
+#   LLM_ENGRAM=1 (1=--lazy-mode on + -ot per_layer_token_embd=CPU, 0=off)
 #   LLM_PARALLEL=1 (slots; >1 adds --kv-unified so all slots share the LLM_CTX pool)
 #   LLM_THREADS, LLM_THREADS_BATCH
 #   LLM_THINKING=1 (1=thinking/default, 0=non-thinking)
-#   Sampling defaults are mode-dependent (Qwen3 model card recommendations):
-#     Thinking mode (LLM_THINKING=1): temp=0.6, top_p=0.95, top_k=20, min_p=0.0
-#     Non-thinking  (LLM_THINKING=0): temp=0.7, top_p=0.8,  top_k=20, min_p=0.0
-#   Override individually with LLM_TEMP, LLM_TOP_P, LLM_TOP_K, LLM_MIN_P.
+#   Sampling defaults are mode-dependent (Qwen4 model card recommendations):
+#     Thinking mode (LLM_THINKING=1): temp=1.0, top_p=0.95, top_k=20, min_p=0.0
+#     Non-thinking  (LLM_THINKING=0): temp=0.7, top_p=0.8, top_k=20, min_p=0.0, presence_penalty=1.5
+#   Override individually with LLM_TEMP, LLM_TOP_P, LLM_TOP_K, LLM_MIN_P,
+#   LLM_PRESENCE_PENALTY.
 #   LLM_COMPACTION_AT defaults to 75% of LLM_CTX; override only when tuning.
 #   LLM_MMPROJ= optional image projector; LLM_USE_MTP=0/1
 #   LLM_LOG_FILE (empty string disables tee logging)
@@ -69,13 +73,13 @@ set -Eeuo pipefail
 fail() { echo "ERROR: $*" >&2; exit 1; }
 warn() { echo "WARN:  $*" >&2; }
 
-MODEL="${LLM_MODEL:-$HOME/models/ornith1.5/Ornith-1.5-35B-A3B-IQ4_XS.gguf}"
+MODEL="${LLM_MODEL:-$HOME/models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf}"
 SERVER="${LLM_SERVER:-$HOME/llama.cpp/build/bin/llama-server}"
 HOST="${LLM_HOST:-127.0.0.1}"
 PORT="${LLM_PORT:-8080}"
 
-CTX="${LLM_CTX:-262144}"
-NCMOE="${LLM_NCMOE:-18}"
+CTX="${LLM_CTX:-524288}"
+NCMOE="${LLM_NCMOE:-24}"
 N_GPU_LAYERS="${LLM_N_GPU_LAYERS:-auto}"
 FIT="${LLM_FIT:-off}"
 FIT_TARGET="${LLM_FIT_TARGET:-1536}"
@@ -86,8 +90,9 @@ UBATCH="${LLM_UBATCH:-512}"
 OFFLOAD_MIN_BATCH="${LLM_OFFLOAD_MIN_BATCH:-}"
 CTX_CHECKPOINTS="${LLM_CTX_CHECKPOINTS:-}"
 CHECKPOINT_EVERY="${LLM_CHECKPOINT_EVERY:-}"
-KV_K="${LLM_KV_K:-q8_0}"
-KV_V="${LLM_KV_V:-q8_0}"
+KV_K="${LLM_KV_K:-q4_0}"
+KV_V="${LLM_KV_V:-q4_0}"
+ENGRAM="${LLM_ENGRAM:-1}"
 PARALLEL="${LLM_PARALLEL:-1}"
 THREADS="${LLM_THREADS:-}"
 THREADS_BATCH="${LLM_THREADS_BATCH:-}"
@@ -100,18 +105,20 @@ THINKING="${LLM_THINKING:-1}"
 [[ "$THINKING" == "0" || "$THINKING" == "1" ]] || fail "LLM_THINKING must be 0 or 1."
 if [[ "$THINKING" == "1" ]]; then
   REASONING_MODE=on
-  # Qwen3 model card, thinking mode: temp=0.6, top_p=0.95, top_k=20, min_p=0
-  TEMP="${LLM_TEMP:-0.6}"
+  # Qwen4 model card, thinking mode: temp=1.0, top_p=0.95, top_k=20, min_p=0
+  TEMP="${LLM_TEMP:-1.0}"
   TOP_P="${LLM_TOP_P:-0.95}"
   TOP_K="${LLM_TOP_K:-20}"
   MIN_P="${LLM_MIN_P:-0.0}"
+  PRESENCE_PENALTY="${LLM_PRESENCE_PENALTY:-0}"
 else
   REASONING_MODE=off
-  # Qwen3 model card, non-thinking mode: temp=0.7, top_p=0.8, top_k=20, min_p=0
+  # Qwen4 model card, non-thinking: temp=0.7, top_p=0.8, top_k=20, min_p=0, presence_penalty=1.5
   TEMP="${LLM_TEMP:-0.7}"
   TOP_P="${LLM_TOP_P:-0.8}"
   TOP_K="${LLM_TOP_K:-20}"
   MIN_P="${LLM_MIN_P:-0.0}"
+  PRESENCE_PENALTY="${LLM_PRESENCE_PENALTY:-1.5}"
 fi
 
 # Default compaction threshold tracks 75% of the active context window.
@@ -138,11 +145,12 @@ for name in CTX NCMOE FIT_TARGET MOE_CACHE_MIB CACHE_RAM BATCH UBATCH TOP_K COMP
   value="${!name}"
   [[ "$value" =~ ^[0-9]+$ ]] || fail "$name must be a non-negative integer (got '$value')."
 done
-(( CTX >= 1 && CTX <= 262144 )) || fail "CTX must be between 1 and the model's 262144 native context."
+(( CTX >= 1 && CTX <= 1048576 )) || fail "CTX must be between 1 and the model's 1048576 native context (default 524288)."
 (( NCMOE <= 40 )) || fail "NCMOE cannot exceed this model's 40 text layers."
 (( BATCH >= 1 && UBATCH >= 1 && UBATCH <= BATCH )) || fail "Require BATCH >= UBATCH >= 1."
 (( FIT_TARGET >= 256 )) || fail "FIT_TARGET should be at least 256 MiB."
 [[ "$USE_MTP" == "0" || "$USE_MTP" == "1" ]] || fail "LLM_USE_MTP must be 0 or 1."
+[[ "$ENGRAM" == "0" || "$ENGRAM" == "1" ]] || fail "LLM_ENGRAM must be 0 or 1."
 [[ -z "$OFFLOAD_MIN_BATCH" || "$OFFLOAD_MIN_BATCH" =~ ^[0-9]+$ ]] \
   || fail "LLM_OFFLOAD_MIN_BATCH must be a non-negative integer when set (got '$OFFLOAD_MIN_BATCH')."
 for name in CTX_CHECKPOINTS CHECKPOINT_EVERY; do
@@ -154,9 +162,12 @@ if [[ -n "$CTX_CHECKPOINTS" ]] && (( CTX_CHECKPOINTS * 64 + CACHE_RAM > 4096 ));
   warn "LLM_CTX_CHECKPOINTS=$CTX_CHECKPOINTS needs roughly $(( CTX_CHECKPOINTS * 64 )) MiB of host RAM (about 64 MiB each) on top of --cache-ram $CACHE_RAM MiB. On a 16 GB host that also holds CPU-resident experts, this risks paging."
 fi
 
-# A full prompt state on this model costs roughly 13 KiB per token (measured: 2115 MiB for
-# 173k tokens). If it exceeds --cache-ram, llama.cpp logs "prompt state size ... exceeds
-# cache size limit, skipping" and long sessions re-prefill from zero after any slot switch.
+# Prompt-state estimate: 13 KiB/token (measured on the previous model at Q8_0
+# KV: 2115 MiB for 173k tokens). Qwen4's Q4_0 KV (~5.6 KiB/token on the 10
+# QSA layers) should cost less, so treat this as a conservative upper bound
+# until measured on this model. If the estimate exceeds --cache-ram, llama.cpp
+# logs "prompt state size ... exceeds cache size limit, skipping" and long
+# sessions re-prefill from zero after any slot switch.
 EST_PROMPT_STATE_MIB=$(( CTX * 13 / 1024 ))
 if (( EST_PROMPT_STATE_MIB > CACHE_RAM )); then
   warn "Estimated full-window prompt state is ${EST_PROMPT_STATE_MIB} MiB, above LLM_CACHE_RAM=$CACHE_RAM MiB. llama.cpp will skip saving it; long sessions will re-prefill from zero. Lower LLM_CTX or raise LLM_CACHE_RAM."
@@ -184,11 +195,12 @@ fi
 case "$KV_K" in q8_0|q4_0|q4_1|iq4_nl|q5_0|q5_1|f16|bf16|f8_e4m3) ;; *) fail "Unsupported LLM_KV_K: $KV_K" ;; esac
 case "$KV_V" in q8_0|q4_0|q4_1|iq4_nl|q5_0|q5_1|f16|bf16|f8_e4m3) ;; *) fail "Unsupported LLM_KV_V: $KV_V" ;; esac
 
-# Warn if the GGUF appears incomplete. HF lists this exact IQ4_XS file as 19.28 GB.
+# Warn if the GGUF appears incomplete. Unsloth lists Qwen4 UD-IQ4_XS shard 1
+# (main weights) as 20.5 GB; the Engram table is the separate second shard.
 MODEL_BYTES="$(stat -c '%s' "$MODEL" 2>/dev/null || echo 0)"
 MODEL_GIB="$(awk -v n="$MODEL_BYTES" 'BEGIN { if (n>0) printf "%.2f", n/1073741824; else print "unknown" }')"
-if (( MODEL_BYTES > 0 && MODEL_BYTES < 18500000000 )); then
-  warn "Model file is ${MODEL_GIB} GiB; expected approximately 17.96 GiB (19.28 GB). Verify the download."
+if (( MODEL_BYTES > 0 && MODEL_BYTES < 19000000000 )); then
+  warn "Model file is ${MODEL_GIB} GiB; expected approximately 19.09 GiB (20.5 GB). Verify the download."
 fi
 
 # CPU thread defaults: physical cores for decode; logical CPUs for prompt processing.
@@ -307,7 +319,7 @@ if [[ -n "$CHECKPOINT_EVERY" ]]; then
   fi
 fi
 
-# Parallel mode. Without --kv-unified the context is split evenly (4 slots at 256K would give each
+# Parallel mode. Without --kv-unified the context is split evenly (4 slots at 512K would give each
 # slot only 64K, and the main agent would lose its window). With it, every slot may use the whole
 # pool, so total tokens across slots must stay below LLM_CTX. Slot 0 is the main agent; the
 # `deliberate` plugin pins its work to slots 1..N-1 so it never evicts the main KV state.
@@ -382,9 +394,15 @@ PLACEMENT=()
 (( NCMOE > 0 )) && PLACEMENT+=(--n-cpu-moe "$NCMOE")
 [[ "$FIT" == "on" ]] && PLACEMENT+=(--fit-target "$FIT_TARGET")
 
+# Engram (n-gram PLE) placement: keep the ~11.5 GB per_layer_token_embd table
+# CPU-side and mmap'd, reading rows on demand, so it never lands in VRAM or
+# floods RSS. LLM_ENGRAM=0 drops both flags (debugging / older builds).
+ENGRAM_ARGS=(--lazy-mode on --override-tensor per_layer_token_embd=CPU)
+[[ "$ENGRAM" == "1" ]] || ENGRAM_ARGS=()
+
 SERVER_ARGS=(
   --model "$MODEL"
-  --alias ornith-1.5-35b-a3b-iq4-xs
+  --alias qwen4-35b-a3b-ud-iq4-xs
   --n-gpu-layers "$N_GPU_LAYERS"
   --fit "$FIT"
   --ctx-size "$CTX"
@@ -401,11 +419,13 @@ SERVER_ARGS=(
   --top-p "$TOP_P"
   --top-k "$TOP_K"
   --min-p "$MIN_P"
+  --presence-penalty "$PRESENCE_PENALTY"
   --threads "$THREADS"
   --threads-batch "$THREADS_BATCH"
   --host "$HOST"
   --port "$PORT"
   ${PLACEMENT[@]+"${PLACEMENT[@]}"}
+  ${ENGRAM_ARGS[@]+"${ENGRAM_ARGS[@]}"}
   ${PARALLEL_ARGS[@]+"${PARALLEL_ARGS[@]}"}
   "${EXTRA[@]}"
 )

@@ -55,6 +55,8 @@ say "Configuring (CUDA on, architecture ${ARCH})"
 cmake -S "$LLAMA_DIR" -B "$LLAMA_DIR/build" \
   -DGGML_CUDA=ON \
   -DCMAKE_CUDA_ARCHITECTURES="$ARCH" \
+  -DGGML_CUDA_FORCE_MMQ=ON \
+  -DGGML_CUDA_FA_QUANTS="q4_0-q4_0;q8_0-q8_0" \
   -DLLAMA_CURL=ON \
   -DCMAKE_BUILD_TYPE=Release
 

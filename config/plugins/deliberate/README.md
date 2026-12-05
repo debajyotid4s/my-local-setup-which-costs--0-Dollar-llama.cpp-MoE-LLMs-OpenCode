@@ -30,7 +30,7 @@ Aborting the turn aborts every path (`context.signal`).
 | Variable | Default | Meaning |
 |---|---|---|
 | `DELIBERATE_BASE_URL` | `http://127.0.0.1:8080/v1` | llama-server |
-| `DELIBERATE_MODEL` | `ornith-1.5-35b-a3b-iq4-xs` | model alias |
+| `DELIBERATE_MODEL` | `qwen4-35b-a3b-ud-iq4-xs` | model alias |
 | `DELIBERATE_MAX_PATHS` | `5` | ceiling for `paths` |
 | `DELIBERATE_BUDGET_NORMAL` / `_DEEP` | `4096` / `10240` | `thinking_budget_tokens` per path |
 | `DELIBERATE_TIMEOUT_MS` | `300000` | per-path timeout |

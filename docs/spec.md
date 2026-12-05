@@ -6,7 +6,7 @@ Nov 29, 2026 · @themachinist
 
 This document is the complete implementation specification for a professional-grade local agentic coding system on a single NVIDIA GPU workstation. An agent reading this should use it to build the target state from scratch, verify an existing installation, or extend it in phase order.
 
-The system is intentionally narrow: OpenCode orchestrates all tasks, the adaptive reasoning controller decides how much thinking each request gets, and llama.cpp serves Ornith-1.5-35B-A3B as the single inference endpoint. Memory is files. Tools are shell, files, git, and two MCP servers. Phase 4 evaluation named three further needs, now in the stack table below: parallel multi-path reasoning (`deliberate`), an ask-or-verify layer (`decision-gate`), and a working-loop command set (`/plan`, `/verify`, `/stop`).
+The system is intentionally narrow: OpenCode orchestrates all tasks, the adaptive reasoning controller decides how much thinking each request gets, and llama.cpp serves Qwen4-35B-A3B (UD-IQ4_XS) as the single inference endpoint. Memory is files. Tools are shell, files, git, and two MCP servers. Phase 4 evaluation named three further needs, now in the stack table below: parallel multi-path reasoning (`deliberate`), an ask-or-verify layer (`decision-gate`), and a working-loop command set (`/plan`, `/verify`, `/stop`).
 
 **Implementation rule:** complete Phase 1 through 4 in order. Phase 4 evaluation (ADR-013, ADR-014, ADR-015) named specific needs; those components are in the stack table below and install only on request (`OPENCODE_EXTRAS=1`). Do not add anything further outside the table until a later phase evaluation names a need.
 
@@ -58,7 +58,7 @@ Agentic_Setup/
     ├── 06-install-docker-isolation.sh
     ├── docker-isolated.sh
     ├── llm-status.sh  llm-cancel.sh  diagnose-cancel.sh  bench-parallel.sh
-    └── ornith-1.5-35b-a3b/{llm-up.sh,llm-stop.sh}
+    └── qwen4-35b-a3b/{llm-up.sh,llm-stop.sh}
 ```
 
 Each project initialized by `05-init-project.sh`:
@@ -80,8 +80,8 @@ Final decisions. Phase 4 evaluation (ADR-013/014/015) named three further needs;
 
 | Component | Status | Purpose |
 | --- | --- | --- |
-| Ornith-1.5-35B-A3B IQ4\_XS | Keep | Primary inference |
-| llama.cpp (b12375+) | Keep | Model serving |
+| Qwen4-35B-A3B UD-IQ4\_XS | Keep (512K window) | Primary inference |
+| llama.cpp (b12969+) | Keep | Model serving |
 | OpenCode v2.3+ | Keep | Agent orchestration |
 | deferred-compaction plugin | Keep | Context lifecycle management |
 | adaptive-reasoning plugin | Keep — Phase 2 | Per-turn reasoning policy and upgrade gates |
@@ -313,7 +313,7 @@ Do not give the agent access to the Docker socket. Do not mount the host filesys
 ### Server invariants
 
 - `--no-context-shift`: required. Deferred-compaction depends on the server erroring at the context limit, not silently truncating history. Any build at or above commit 77e2db8 has this flag.
-- `--jinja`: required for the Qwen3/Ornith chat template.
+- `--jinja`: required for the Qwen4 chat template.
 - `--reasoning on/off`: set by the launcher per `LLM_THINKING`. Do not set `--reasoning-budget` at the CLI — it overrides per-request `thinking_budget_tokens` and disables the adaptive reasoning controller.
 - `--parallel 1`: one slot by default. Sequential model; `LLM_PARALLEL=N` (with `--kv-unified`) is opt-in per ADR-013 and unmeasured on this machine. Slot 0 stays with the main agent, `deliberate` pins to slots 1..N-1, and `deliberate` refuses on a single slot.
 - Sampling defaults are mode-dependent (Qwen3 model card):
@@ -332,10 +332,10 @@ curl -sf http://127.0.0.1:8080/slots | jq '.[0].n_ctx'
 ```
 
 `opencode.json` `limit.context` must be <= `LLM_CTX` on the server. The default operating point is
-`LLM_CTX=262144` with `limit.context/input/output = 262144/229376/32768` and deferred compaction at
-196,608. Keep the three tied together; the prompt state costs ~13 KiB/token, so states above
-`LLM_CACHE_RAM` (~123K tokens at the 1.5 GiB default) are skipped and re-prefill on a slot switch.
-Use `LLM_CTX=65536` when cache reuse matters more than window size.
+`LLM_CTX=524288` with `limit.context/input/output = 524288/458752/65536` and deferred compaction at
+393,216. Keep the three tied together; the Q4_0 KV alone costs ~5.6 KiB/token on the 10 QSA layers,
+so prompt states above `LLM_CACHE_RAM` are skipped and re-prefill on a slot switch. Use
+`LLM_CTX=65536` when cache reuse matters more than window size.
 
 ### Resource monitoring during long sessions
 

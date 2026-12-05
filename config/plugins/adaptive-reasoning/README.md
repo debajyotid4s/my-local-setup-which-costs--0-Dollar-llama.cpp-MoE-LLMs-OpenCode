@@ -1,9 +1,9 @@
 # adaptive-reasoning
 
-OpenCode V2 plugin that matches Ornith-1.5's thinking mode to the task and ends
+OpenCode V2 plugin that matches Qwen4's thinking mode to the task and ends
 repetitive reasoning at runtime.
 
-Ornith exposes a native `enable_thinking` template switch. NORMAL and DEEP send a per-request
+Qwen4 exposes a native `enable_thinking` template switch. NORMAL and DEEP send a per-request
 `thinking_budget_tokens` (8192 / 32768) as the hard ceiling, and arm llama.cpp's `reasoning_control`, which
 lets the plugin end a stagnating reasoning block through `POST /v1/chat/completions/control`.
 
@@ -72,7 +72,7 @@ user prompt starts from its own classification, so DEEP never outlives the turn 
 | `ADAPTIVE_REASONING_TOOL_REPEAT` | `3` | identical consecutive tool calls before logging |
 | `ADAPTIVE_REASONING_TOOL_ROUNDS` | `4` | tool rounds before NORMAL → DEEP |
 | `ADAPTIVE_REASONING_DISABLE` | unset | `1` loads the plugin but registers nothing |
-| `ADAPTIVE_REASONING_MAX_REQUEST_BYTES` | `1048576` | reject primary/compaction requests above this size (1 MiB) |
+| `ADAPTIVE_REASONING_MAX_REQUEST_BYTES` | `2097152` | reject primary/compaction requests above this size (2 MiB) |
 | `ADAPTIVE_REASONING_ABORT_GRACE_MS` | `15000` | wait for slot release after an abort before warning; `0` = off |
 | `ADAPTIVE_REASONING_ABORT_RESTART_CMD` | unset | shell command for a stuck single-slot server |
 | `ADAPTIVE_REASONING_LOG` | `~/.local/share/opencode/adaptive-reasoning.log` | decision log |
