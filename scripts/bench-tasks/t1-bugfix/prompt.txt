@@ -1,0 +1,2 @@
+In this directory, run `python3 test_stats.py`. It fails. Fix the implementation in stats.py
+(do NOT modify the test file) so the test passes, then run the test again to confirm.

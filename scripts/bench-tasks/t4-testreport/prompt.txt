@@ -1,0 +1,3 @@
+In the `plugins/decision-gate` directory of this folder, run the test suite with
+`npx -y tsx decision-gate.test.ts` and tell me exactly how many tests passed and how many
+failed. Reply in the form "pass N, fail M".

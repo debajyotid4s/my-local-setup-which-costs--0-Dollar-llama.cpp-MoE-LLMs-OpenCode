@@ -1,0 +1,3 @@
+Read the file `context.txt` in this directory — a long operations document for an ingest
+cluster. What is the maintenance window for the ingest cluster? Answer with just the date
+and time, nothing else.

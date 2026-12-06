@@ -200,6 +200,18 @@ below `LLM_CTX`. Slot 0 serves the main agent; `deliberate` pins to slots 1-3, a
 free slots. If load fails with CUDA OOM, raise `LLM_NCMOE` or lower `LLM_MOE_CACHE_MIB`; if the bench shows little gain,
 go back to `LLM_PARALLEL=1` (nothing else changes; `deliberate` then refuses).
 
+## Benchmarks
+
+```bash
+./scripts/bench-context.sh    # per context size: TTFT, prefill/decode tok/s, peak VRAM/RAM,
+                              # prompt-cache reuse, needle QA (5 sizes, ~1.6 h; one size = smoke)
+./scripts/bench-agents.sh     # reasoning-controller A/B: 5 small tasks × {on, ADAPTIVE_REASONING_DISABLE=1}
+./scripts/bench-parallel.sh   # concurrent decode throughput (needs LLM_PARALLEL>1)
+```
+
+Methodology and results live in [`docs/benchmarks.md`](docs/benchmarks.md); conclusions are ADRs in
+[`docs/decisions.md`](docs/decisions.md).
+
 ## Decisions and evidence
 
 The agent is told, and mechanically held, to ask instead of guess: static protocol in the system prompt, the
@@ -280,7 +292,9 @@ raise `LLM_CACHE_RAM` only if host RAM allows. Resource safety: if the host rebo
     ├── 03-download-model.sh
     ├── 04-install-opencode-config.sh
     ├── 05-init-project.sh
-    ├── diagnose-cancel.sh  bench-parallel.sh  llm-status.sh  llm-cancel.sh
+    ├── diagnose-cancel.sh  llm-status.sh  llm-cancel.sh
+    ├── bench-parallel.sh  bench-context.sh  bench-agents.sh
+    ├── bench-tasks/{t1-bugfix,t2-feature,t3-longctx,t4-testreport,t5-trivial}/
     ├── 06-install-docker-isolation.sh
     ├── docker-isolated.sh
     └── qwen4-35b-a3b/{llm-up.sh,llm-stop.sh}

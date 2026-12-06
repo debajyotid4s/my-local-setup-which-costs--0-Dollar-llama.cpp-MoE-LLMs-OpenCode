@@ -243,3 +243,69 @@ Volta code. Decision: `02` now derives `CUDA_ROOT` from the chosen nvcc, exports
 `-DCUDAToolkit_ROOT="$CUDA_ROOT"` so compile and link use one toolkit, and the stale-cache
 check also compares `CUDAToolkit_NVCC_EXECUTABLE` against the chosen nvcc (a mismatch forces
 the same `--fresh` reconfigure). Verified by rebuilding and re-running the live inference.
+
+## ADR-021 — Qwen4 thinking controls verified: `thinking_budget_tokens` is enforced server-side
+
+The Qwen4 migration left an open question (setup-phases, Qwen4 section): does the template honour
+`enable_thinking`, and is `thinking_budget_tokens` honoured — or are the per-request budgets of
+ADR-003 cosmetic? Verified on the live server (build 13005):
+
+- The rendered chat template (11,373 bytes from `GET /props`) references `enable_thinking` (×10)
+  and `reasoning_effort` (×15, including a conflict check against `enable_thinking`) but contains
+  no `budget*` variable at all. So the budget is not a template input.
+- The server reads it anyway: `server-common.cpp:1780-1781` parses `reasoning_budget_tokens` with
+  `thinking_budget_tokens` as the fallback key, and — only when the rendered session produced
+  thinking end tags (line 1786) — passes it to the sampling layer (`server-schema.cpp:355`,
+  `server-context.cpp:3107-3114`), which force-ends the thinking block at the budget.
+  `reasoning_effort` is parsed at `server-common.cpp:1747-1765`; `none`/`off` disables thinking
+  (the FAST path relies on this).
+- Live A/B, identical prompt ("estimate grains of sand covering Earth's beaches", max_tokens 3000,
+  temp 1.0): with `thinking_budget_tokens: 250` the model produced 1477 completion tokens total
+  (914 reasoning chars) and a complete answer; without a budget it spent all 3000 tokens on
+  reasoning (8364 chars) and never reached an answer. The budget cut thinking short and forced the
+  answer — it is a real ceiling, not a cosmetic field.
+- Side observation: the repeat of the same 44-token prompt hit `cached_tokens: 40` — prompt-cache
+  reuse works at small sizes (consistent with ADR-009's ~123K ceiling).
+
+Decision: keep the per-request budgets as sent by `adaptive-reasoning` (NORMAL 8192, DEEP 32768);
+no launcher-level `--reasoning-budget` is needed. On the wire NORMAL and DEEP differ only in the
+budget value (both send `enable_thinking: true`, no `reasoning_effort`) plus the plugin-side
+character/repeat guards, so the budget is the real NORMAL-vs-DEEP lever and it works.
+Consequence: setup-phases' thinking-controls box is ticked; runaway thinking without a budget
+(observed above) is exactly what the abort watchdog exists for.
+
+## ADR-022 — Reasoning-controller A/B: no correctness gain on this task set, real latency cost, and the DEEP gate over-fires
+
+Proposal 3 asked whether the adaptive-reasoning controller actually helps — correctness, tests
+passed, tool errors, time — not just whether the FAST/NORMAL/DEEP gates fired. Measured with
+`scripts/bench-agents.sh`: five repeatable tasks (seeded bug-fix; feature+test against hidden
+reference tests; needle QA in a generated ~23K-token document; test-suite report; trivial
+question), each run once with the plugin on and once with `ADAPTIVE_REASONING_DISABLE=1`, each in
+a pristine scratch dir, each verified by the task's own independent check — never by the model's
+report. Full table: `docs/benchmarks.md`.
+
+Results (on vs off, wall seconds): t1 783 vs 39; t2 87 vs 43; t3 46 vs 47; t4 22 vs 17;
+t5 17 vs 7. Verify: 5/5 both conditions. Tool errors: 0 both conditions.
+
+Conclusions:
+
+1. **No correctness difference on this set** — both conditions solved all five tasks. The set is
+   too easy to exercise the controller's intended benefit (deeper reasoning on hard problems);
+   that side of the ledger is unmeasured, not proven absent.
+2. **The latency cost is real and one-sided.** Every task was slower with the plugin, and t1 — a
+   one-line `+ 1` bug — took 20x longer (783 s vs 39 s). The plugin log shows why: the turn hit
+   the 4-tool-round gate and upgraded NORMAL → DEEP ("4 tool rounds"), spending a 32K-token
+   budget on a trivial fix. This is exactly the concern the proposal named: the tool-round
+   threshold is a heuristic, and a long turn is not necessarily a hard problem.
+3. **No gate misfires in the other direction** were observed (no task needed DEEP and stayed
+   NORMAL), but with n=1 per condition that is an absence of evidence, not a result.
+
+Decision: keep the controller as-is for now — changing the gate thresholds on one slow task is
+not evidence-driven — but do not claim it improves outcomes until a harder, graded task set shows
+a correctness delta worth the latency. Revisit `ADAPTIVE_REASONING_TOOL_ROUNDS` only with that
+data.
+
+Harness fact recorded for future A/Bs: `opencode run` delegates to the persistent background
+service, which never sees per-run environment — the first attempt's "off" rows were invalid
+(policies still fired). Per-run env isolation requires `opencode run --standalone` (private
+server). Verified: the off runs now log exactly one line, `disabled by ADAPTIVE_REASONING_DISABLE=1`.

@@ -1,0 +1,86 @@
+# Live benchmarks — Qwen4-35B-A3B on V100 16 GB
+
+Every number below was produced on this machine by the command shown. A number is only listed
+once observed; expected/design values are marked as such.
+
+## Baseline (2026-12-06, `wakeupdas up`, stock `LLM_*` defaults)
+
+| metric | value | how |
+|---|---|---|
+| model load → `/health` ok | 1 m 52 s | `wakeupdas up` summary |
+| llama-server build | 1.1.1-dev build 13005, commit 0a069810e | `llama-server --version` |
+| idle VRAM | 15871 / 16384 MiB used (513 MiB free) | `nvidia-smi --query-gpu=memory.used,memory.total` |
+| host RAM | 5232 MiB used, 10580 MiB available | `free -m` |
+| slot 0 `n_ctx` | 524288 | `curl /slots \| jq .[0].n_ctx` |
+| OpenCode limits | context 524288 / input 458752 / output 65536 | `config/opencode.json` `limit` |
+| compaction threshold | 393216 (75 %) | boot banner |
+| sampling, thinking mode | temp 1.0, top_p 0.95, top_k 20, min_p 0.0 | boot banner |
+| placement flags | `--n-cpu-moe 24`, `--lazy-mode on`, `--override-tensor per_layer_token_embd=CPU`, `--cache-ram 1536`, `--reasoning on` | `ps -eo args \| grep llama-server` |
+| prompt-state warning | 6656 MiB > `LLM_CACHE_RAM=1536` → llama.cpp skips saving; long sessions re-prefill from zero | boot banner |
+
+First request after boot pays warm-up: a 44-token prompt took `prompt_ms 25260` on the first call
+vs `541 ms` on the immediate repeat (40/44 tokens served from the prompt cache).
+
+## Thinking controls (ADR-021)
+
+Same prompt, `max_tokens 3000`, temp 1.0, via `POST /v1/chat/completions`:
+
+| request | completion tokens | reasoning chars | outcome |
+|---|---|---|---|
+| `thinking_budget_tokens: 250` | 1477 | 914 | thinking cut short, complete answer |
+| no budget | 3000 (cap) | 8364 | still reasoning at the cap, no answer |
+
+## Context profiles
+
+One request per size: needle-in-haystack prompt of exactly N tokens (incident ticket `INC-4471`
+embedded at 50 % depth), thinking off (`reasoning_effort: none` + `chat_template_kwargs.enable_thinking:
+false` — without the explicit `false` the template keeps thinking on this build),
+`max_tokens 200`, `temperature 0`. TTFT = wall time from
+request send to the first streamed content delta; rates and prompt time from the response
+`timings`; VRAM/RAM sampled every second across both requests. R2 repeats the identical request
+(non-stream) to measure prompt-cache reuse.
+
+<!-- bench:context:rows -->
+| size | TTFT ms | prompt ms | prefill tok/s | decode tok/s | peak VRAM MiB | peak host MiB | needle | R2 prompt ms | R2 cached tok |
+|---:|---:|---:|---:|---:|---:|---:|:---:|---:|---:|
+| 4109 | 10107 | 10020 | 410 | 33 | 15973 | 5888 | ✓ | 129 | 4118 |
+| 32778 | 63489 | 63384 | 517 | 30 | 15973 | 5414 | ✓ | 140 | 32787 |
+| 131191 | 283904 | 283606 | 463 | 23 | 15973 | 6280 | ✓ | 185 | 131200 |
+| 393801 | 1105461 | 1105266 | 356 | 14 | 15973 | 6458 | ✓ | 250 | 393810 |
+| 524060 | 1728332 | 1727653 | 303 | 9 | 15973 | 6815 | ✓ | 294 | 524069 |
+<!-- /bench:context:rows -->
+
+Reading the table: prefill falls 517 → 303 tok/s from 32K to the full window (TTFT at 524K ≈
+28.8 min), decode falls 33 → 9 tok/s as KV grows, and peak VRAM is flat at 15973 MiB because the
+launcher preallocates the whole window at boot (host RAM absorbs the growth: 5.4 → 6.8 GiB).
+R2 reuses the same slot's resident KV (in-slot prefix reuse — the mechanism an agent's next turn
+uses), not the `--cache-ram 1536` file copy, which the boot banner says cannot hold a full-window
+state (6656 MiB) and therefore does not survive a restart or slot switch. Needle retrieval
+succeeded at every depth, including 524K.
+
+## Reasoning-controller A/B
+
+Same five tasks with the plugin active (`on`) and with `ADAPTIVE_REASONING_DISABLE=1` (`off`),
+one run each, sequential, pristine scratch dir per run. `verify` is the task's independent
+check (hidden tests / grep against the final answer), never the model's own report.
+
+<!-- bench:agents:rows -->
+| task | condition | wall s | exit | verify | tool errors | new plugin log lines |
+|---|---|---:|---:|:---:|---:|---:|
+| t1-bugfix | on | 783 | 0 | ✓ | 0 | 10 |
+| t1-bugfix | off | 39 | 0 | ✓ | 0 | 1 |
+| t2-feature | on | 87 | 0 | ✓ | 0 | 8 |
+| t2-feature | off | 43 | 0 | ✓ | 0 | 1 |
+| t3-longctx | on | 46 | 0 | ✓ † | 0 | 5 |
+| t3-longctx | off | 47 | 0 | ✓ | 0 | 1 |
+| t4-testreport | on | 22 | 0 | ✓ | 0 | 5 |
+| t4-testreport | off | 17 | 0 | ✓ | 0 | 1 |
+| t5-trivial | on | 17 | 0 | ✓ | 0 | 3 |
+| t5-trivial | off | 7 | 0 | ✓ | 0 | 1 |
+<!-- /bench:agents:rows -->
+
+† t3/on first ran with a fixture that required the literal `2027-04-19`; the model answered
+"April 19, 2027 at 03:17 UTC" — semantically correct. Fixture relaxed to accept both formats and
+the run re-verified ✓. All rows come from runs with `--standalone` (the first A/B attempt ran
+against the persistent background service, which ignores per-run env — its "off" rows were
+invalid and are not shown).

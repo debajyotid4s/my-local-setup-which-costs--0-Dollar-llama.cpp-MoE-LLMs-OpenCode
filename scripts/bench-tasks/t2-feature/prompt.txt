@@ -1,0 +1,10 @@
+Create a file `slugify.py` exposing a function `slugify(text: str) -> str` that follows these
+rules exactly:
+
+1. Lowercase the input first.
+2. Any run of characters outside [a-z0-9] becomes a single `-`.
+3. Leading and trailing `-` are stripped.
+4. Empty input returns `''`.
+
+Then create `test_slugify.py` with at least 5 assertions covering the rules (including unicode
+input and repeated separators), and run it until it passes.
