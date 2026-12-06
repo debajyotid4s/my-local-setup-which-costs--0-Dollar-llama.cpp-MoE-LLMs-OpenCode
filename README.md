@@ -7,7 +7,8 @@ request gets. No API keys, no cloud inference, no vector database.
 - **One model.** Qwen4-35B-A3B UD-IQ4_XS on llama.cpp, 512K context (1M native); one slot by default, opt-in parallel slots.
 - **Adaptive reasoning.** FAST/NORMAL/DEEP chosen per prompt, upgraded mid-turn when the work gets harder.
 - **Parallel thinking.** `deliberate` runs independent reasoning paths side by side; disagreement means "ask the user".
-- **Decision control.** Ask protocol, read-before-edit ledger and permission rules keep the model from deciding alone.
+- **Decision control.** Ask protocol and permission rules apply by default; the opt-in
+  read-before-edit ledger (`decision-gate`) refuses edits of files the model never read.
 - **File memory.** `.agent/HANDOFF.md` and `.agent/SCRATCH.md`, no database.
 - **Safe tools.** Shell, files, git; Context7 + Playwright MCP; Docker isolation for untrusted code.
 
@@ -24,7 +25,7 @@ Full design: [`docs/spec.md`](docs/spec.md). Phase status: [`docs/setup-phases.m
 | System RAM | 16 GB | 32 GB comfortable |
 | OS | Debian/Ubuntu | Scripts use `apt-get` |
 | CUDA | 12.x | Volta requires 12.x; newer GPUs accept 12.x or 13.x |
-| Disk | ~31 GB free | Model is ~32 GB (two GGUF shards) |
+| Disk | ~35 GB free | Model is ~32 GB (two GGUF shards) + build output + headroom |
 | Docker | Optional | Only for isolated execution and the server image |
 
 The NVIDIA driver and CUDA toolkit must already be installed. `01-install-deps.sh` never installs
@@ -211,6 +212,20 @@ go back to `LLM_PARALLEL=1` (nothing else changes; `deliberate` then refuses).
 
 Methodology and results live in [`docs/benchmarks.md`](docs/benchmarks.md); conclusions are ADRs in
 [`docs/decisions.md`](docs/decisions.md).
+
+Headline results (measured 2026-12-06 on this machine):
+
+- Prefill degrades 517 → 303 tok/s from 32K to the full 524K window (TTFT ≈ 28.8 min at 524K);
+  decode degrades 33 → 9 tok/s as the KV grows; peak VRAM is flat because the launcher
+  preallocates the whole window at boot.
+- Needle-in-haystack retrieval succeeded at every depth tested, including 524K.
+- `thinking_budget_tokens` is enforced server-side, not by the template (ADR-021): a 250-token
+  budget produced an answer in 1477 tokens; without a budget the model spent all 3000 tokens on
+  reasoning and never answered.
+- Controller A/B (ADR-022): 5/5 task correctness in both conditions, but the plugin was slower on
+  every task — a one-line bug-fix took 783 s with the controller vs 39 s without, because the
+  4-tool-round gate upgraded the trivial fix to DEEP. No correctness gain measured on this easy
+  set; gate thresholds stay until a harder graded set justifies them.
 
 ## Decisions and evidence
 
