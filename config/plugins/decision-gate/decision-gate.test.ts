@@ -8,6 +8,8 @@ import {
   definition,
   guardTool,
   pathFromInput,
+  pathsFromInput,
+  pathsFromPatchText,
   shouldInject,
 } from "./decision-gate.ts"
 
@@ -48,6 +50,60 @@ test("unknown tools, missing paths and a disabled ledger pass through", () => {
   assert.equal(guardTool("edit", { filePath: "a.ts" }, "s", "/p", ledger, { ...CFG, enforce: false }, () => true), null)
   assert.equal(pathFromInput({ file_path: "x" }), "x")
   assert.equal(pathFromInput(null), undefined)
+})
+
+test("patch is an edit tool by default and its paths are extracted from patchText", () => {
+  assert.ok(CFG.editTools.includes("patch"), "opencode v2.4 exposes a multi-file `patch` tool")
+  const paths = pathsFromPatchText(
+    [
+      "*** Update File: a.ts",
+      "@@",
+      "-old",
+      "+new",
+      "*** Add File: b.ts",
+      "+brand new",
+      "*** Delete File: c.ts",
+      "*** Update File: d.ts",
+      "*** Move to: e.ts",
+    ].join("\n"),
+  )
+  assert.deepEqual(paths, ["a.ts", "b.ts", "c.ts", "d.ts", "e.ts"])
+  assert.deepEqual(pathsFromInput({ patchText: "*** Update File: a.ts\n" }), ["a.ts"])
+})
+
+test("patch on an existing unread file is blocked; after a read it passes", () => {
+  const ledger = new Ledger()
+  const ex = exists(["/proj/a.ts"])
+  const patch = { patchText: "*** Update File: a.ts\n@@\n-old\n+new\n*** Add File: new.ts\n+x\n" }
+  const msg = guardTool("patch", patch, "s", "/proj", ledger, CFG, ex)
+  assert.match(msg!, /Read-before-edit: a\.ts exists but has not been read/)
+  assert.equal(guardTool("read", { filePath: "a.ts" }, "s", "/proj", ledger, CFG, ex), null)
+  assert.equal(guardTool("patch", patch, "s", "/proj", ledger, CFG, ex), null)
+})
+
+test("a patch checks every file it touches, not just the first", () => {
+  const ledger = new Ledger()
+  const ex = exists(["/proj/seen.ts", "/proj/hidden.ts", "/proj/other.ts"])
+  guardTool("read", { filePath: "seen.ts" }, "s", "/proj", ledger, CFG, ex)
+  const msg = guardTool(
+    "patch",
+    { patchText: "*** Update File: seen.ts\n*** Update File: hidden.ts\n*** Delete File: other.ts\n" },
+    "s",
+    "/proj",
+    ledger,
+    CFG,
+    ex,
+  )
+  assert.match(msg!, /Read-before-edit: hidden\.ts, other\.ts/)
+  assert.doesNotMatch(msg!, /Read-before-edit: seen\.ts/)
+})
+
+test("deleting an existing unread file is gated; deleting after a read passes", () => {
+  const ledger = new Ledger()
+  const ex = exists(["/proj/old.ts"])
+  assert.ok(guardTool("patch", { patchText: "*** Delete File: old.ts\n" }, "s", "/proj", ledger, CFG, ex))
+  guardTool("read", { filePath: "old.ts" }, "s", "/proj", ledger, CFG, ex)
+  assert.equal(guardTool("patch", { patchText: "*** Delete File: old.ts\n" }, "s", "/proj", ledger, CFG, ex), null)
 })
 
 test("protocol goes to primary agents only", () => {

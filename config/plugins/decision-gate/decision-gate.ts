@@ -46,6 +46,35 @@ export function pathFromInput(input: unknown): string | undefined {
   return undefined
 }
 
+/**
+ * The `patch` tool (opencode v2.4.x) carries its file list inside `patchText` as
+ * `*** Update File:` / `*** Add File:` / `*** Delete File:` / `*** Move to:` lines, so
+ * `pathFromInput` cannot see them. One patch may touch many files; every one of them must
+ * be gated, not just the first.
+ */
+export function pathsFromPatchText(text: string): string[] {
+  const out: string[] = []
+  const re = /^\*\*\* (?:Update File|Add File|Delete File|Move to): (.+)$/gm
+  let m: RegExpExecArray | null = re.exec(text)
+  while (m !== null) {
+    const p = m[1].trim()
+    if (p) out.push(p)
+    m = re.exec(text)
+  }
+  return out
+}
+
+/** Every file a tool call would touch: a single path key, or the paths inside a patch. */
+export function pathsFromInput(input: unknown): string[] {
+  const single = pathFromInput(input)
+  if (single) return [single]
+  if (typeof input === "object" && input !== null) {
+    const patchText = (input as Record<string, unknown>).patchText
+    if (typeof patchText === "string" && patchText.length > 0) return pathsFromPatchText(patchText)
+  }
+  return []
+}
+
 export function absolutePath(cwd: string, p: string): string {
   return isAbsolute(p) ? resolve(p) : resolve(cwd, p)
 }
@@ -98,7 +127,7 @@ function list(value: string | undefined, fallback: readonly string[]): readonly 
 export function configFromEnv(): GateConfig {
   return {
     readTools: list(process.env.DECISION_GATE_READ_TOOLS, ["read"]),
-    editTools: list(process.env.DECISION_GATE_EDIT_TOOLS, ["edit", "write"]),
+    editTools: list(process.env.DECISION_GATE_EDIT_TOOLS, ["edit", "write", "patch"]),
     skipAgents: list(process.env.DECISION_GATE_SKIP_AGENTS, DEFAULT_SKIP_AGENTS),
     enforce: process.env.DECISION_GATE_LEDGER !== "0",
   }
@@ -117,14 +146,13 @@ export function guardTool(
   config: GateConfig,
   exists: (path: string) => boolean = existsSync,
 ): string | null {
-  const raw = pathFromInput(input)
-  if (!raw) return null
-  const file = absolutePath(cwd, raw)
+  const raws = pathsFromInput(input)
+  if (raws.length === 0) return null
 
   let isRead = false
   for (const name of config.readTools) if (name === tool) isRead = true
   if (isRead) {
-    ledger.mark(session, file)
+    for (const raw of raws) ledger.mark(session, absolutePath(cwd, raw))
     return null
   }
 
@@ -132,15 +160,23 @@ export function guardTool(
   for (const name of config.editTools) if (name === tool) isEdit = true
   if (!isEdit || !config.enforce) return null
 
-  if (!exists(file) || ledger.has(session, file)) {
-    ledger.mark(session, file) // after a write the model knows the content
-    return null
+  // A patch touches several files: every existing file in it must have been read.
+  const unread: string[] = []
+  for (const raw of raws) {
+    const file = absolutePath(cwd, raw)
+    if (exists(file) && !ledger.has(session, file)) unread.push(raw)
   }
-  return (
-    `Read-before-edit: ${raw} exists but has not been read in this session ` +
-    `(or the context was compacted since). Read it with the read tool, then repeat the edit. ` +
-    `Do not edit a file from memory.`
-  )
+  if (unread.length > 0) {
+    const list = unread.join(", ")
+    const verb = unread.length === 1 ? "exists but has not been read" : "exist but have not been read"
+    return (
+      `Read-before-edit: ${list} ${verb} in this session ` +
+      `(or the context was compacted since). Read ${unread.length === 1 ? "it" : "them"} with the read tool, then repeat the edit. ` +
+      `Do not edit a file from memory.`
+    )
+  }
+  for (const raw of raws) ledger.mark(session, absolutePath(cwd, raw)) // after a write the model knows the content
+  return null
 }
 
 // ───────────────────────── plugin wiring ─────────────────────────
