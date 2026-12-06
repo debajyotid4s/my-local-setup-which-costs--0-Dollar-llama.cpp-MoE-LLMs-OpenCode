@@ -4,6 +4,9 @@ A local-first coding agent for one NVIDIA GPU workstation. OpenCode orchestrates
 `llama-server` serves Qwen4-35B-A3B, and a small plugin stack decides how much thinking each
 request gets. No API keys, no cloud inference, no vector database.
 
+<img width="2560" height="1660" alt="homelab-agentic-diagram" src="https://github.com/user-attachments/assets/6c55b2ae-ea14-4da9-ad5f-2c0fc5b53877" />
+
+
 - **One model.** Qwen4-35B-A3B UD-IQ4_XS on llama.cpp, 512K context (1M native); one slot by default, opt-in parallel slots.
 - **Adaptive reasoning.** FAST/NORMAL/DEEP chosen per prompt, upgraded mid-turn when the work gets harder.
 - **Parallel thinking.** `deliberate` runs independent reasoning paths side by side; disagreement means "ask the user".
