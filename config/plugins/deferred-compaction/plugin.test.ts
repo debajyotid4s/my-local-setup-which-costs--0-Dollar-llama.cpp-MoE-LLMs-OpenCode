@@ -53,6 +53,8 @@ function harness(models: Record<string, string> = {}) {
 
 async function start(h: ReturnType<typeof harness>, provider?: string) {
   process.env.DEFERRED_COMPACTION_POLL_MS = "50"
+  // Deterministic threshold for the small limits used in these wiring tests.
+  process.env.DEFERRED_COMPACTION_THRESHOLD = "0.8"
   if (provider) process.env.DEFERRED_COMPACTION_PROVIDER = provider
   else delete process.env.DEFERRED_COMPACTION_PROVIDER
   return await definition.setup(h.ctx)

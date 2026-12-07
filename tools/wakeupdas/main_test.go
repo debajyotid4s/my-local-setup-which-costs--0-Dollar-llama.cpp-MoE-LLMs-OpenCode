@@ -279,6 +279,24 @@ func TestSimpleLogFilter(t *testing.T) {
 	}
 }
 
+func TestParseMiB(t *testing.T) {
+	for _, c := range []struct {
+		in   string
+		want int
+		ok   bool
+	}{
+		{"132 MiB", 132, true},
+		{" 513   MiB ", 513, true},
+		{"n/a", 0, false},
+		{"", 0, false},
+	} {
+		got, ok := parseMiB(c.in)
+		if got != c.want || ok != c.ok {
+			t.Errorf("parseMiB(%q) = (%d, %v), want (%d, %v)", c.in, got, ok, c.want, c.ok)
+		}
+	}
+}
+
 func TestLogFilePathAndWithEnv(t *testing.T) {
 	// Unset → default next to home; set → honored (even empty = disabled).
 	t.Setenv("LLM_LOG_FILE", "")

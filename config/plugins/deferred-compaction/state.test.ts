@@ -213,7 +213,7 @@ test("a compaction stuck without ended/failed stops blocking", () => {
   s.markRequested(id, T0)
   s.handle({ type: "session.compaction.started", data: { sessionID: id } }, T0)
   assert.equal(s.tick(T0 + 60_000), null)
-  const after = s.tick(T0 + 30 * 60_000 + 1)
+  const after = s.tick(T0 + 120 * 60_000 + 1)
   assert.ok(after === id || after === other)
 })
 
@@ -229,6 +229,12 @@ test("keeps retrying after repeated failures without giving up", () => {
     now += 10_000 * Math.min(i + 1, 3)
   }
   assert.equal(s.tick(now), id)
+})
+
+test("defaults target 475,000 of 524,288 and a 120-minute watchdog", () => {
+  const s = new CompactionScheduler({ providerID: "v100" })
+  assert.ok(Math.abs(s.options.thresholdRatio - 475_000 / 524_288) < 1e-9)
+  assert.equal(s.options.compactionTimeoutMs, 120 * 60 * 1000)
 })
 
 test("ignores sessions from other providers and subagents", () => {

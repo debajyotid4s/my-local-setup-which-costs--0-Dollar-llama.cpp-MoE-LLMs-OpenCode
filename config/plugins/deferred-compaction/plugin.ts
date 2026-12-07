@@ -57,7 +57,7 @@ export const definition = {
 
     const scheduler = new CompactionScheduler({
       providerID,
-      thresholdRatio: num(process.env.DEFERRED_COMPACTION_THRESHOLD, 0.75),
+      thresholdRatio: num(process.env.DEFERRED_COMPACTION_THRESHOLD, 475_000 / 524_288),
       prewarmRatio: num(process.env.DEFERRED_COMPACTION_PREWARM, 0.65),
       prewarmIdleMs: num(process.env.DEFERRED_COMPACTION_IDLE_MS, 10 * 60 * 1000),
     })

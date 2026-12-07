@@ -30,6 +30,20 @@ Same prompt, `max_tokens 3000`, temp 1.0, via `POST /v1/chat/completions`:
 | `thinking_budget_tokens: 250` | 1477 | 914 | thinking cut short, complete answer |
 | no budget | 3000 (cap) | 8364 | still reasoning at the cap, no answer |
 
+## Server-side fallback (ADR-023)
+
+`llama-server` now runs with `--reasoning-budget 2048` and the wrap-up message. A direct
+`POST /v1/chat/completions` with no budget field (the path scripts and `a.py` use) on the same
+"grains of sand" prompt, `max_tokens 3000`, temp 1.0:
+
+| request | wall | completion tokens | answer |
+|---|---:|---:|---|
+| no budget field, server fallback 2048 | 24.4 s | 681 | complete (468 chars) |
+
+Before ADR-023 the same path spent all 3000 tokens on reasoning and never answered (table above).
+The fallback is a ceiling, not a target: the model stopped at 681 tokens because the wrap-up
+message told it to act.
+
 ## Context profiles
 
 One request per size: needle-in-haystack prompt of exactly N tokens (incident ticket `INC-4471`
@@ -45,14 +59,15 @@ request send to the first streamed content delta; rates and prompt time from the
 |---:|---:|---:|---:|---:|---:|---:|:---:|---:|---:|
 | 4109 | 10107 | 10020 | 410 | 33 | 15973 | 5888 | ✓ | 129 | 4118 |
 | 32778 | 63489 | 63384 | 517 | 30 | 15973 | 5414 | ✓ | 140 | 32787 |
-| 131191 | 283904 | 283606 | 463 | 23 | 15973 | 6280 | ✓ | 185 | 131200 |
+| 131191 | 303460 | 303331 | 433 | 17 | 15461 | 6087 | ✓ | 200 | 131200 |
 | 393801 | 1105461 | 1105266 | 356 | 14 | 15973 | 6458 | ✓ | 250 | 393810 |
 | 524060 | 1728332 | 1727653 | 303 | 9 | 15973 | 6815 | ✓ | 294 | 524069 |
 <!-- /bench:context:rows -->
 
 Reading the table: prefill falls 517 → 303 tok/s from 32K to the full window (TTFT at 524K ≈
-28.8 min), decode falls 33 → 9 tok/s as KV grows, and peak VRAM is flat at 15973 MiB because the
-launcher preallocates the whole window at boot (host RAM absorbs the growth: 5.4 → 6.8 GiB).
+28.8 min), decode falls 33 → 9 tok/s as KV grows, and peak VRAM was flat at 15973 MiB with the old
+1024-MiB MoE cache (host RAM absorbs the growth: 5.4 → 6.8 GiB). The 2026-12-07 131K rerun with
+`LLM_MOE_CACHE_MIB=512` peaked at 15,461 MiB, leaving 923 MiB free (the >= 400 MiB target).
 R2 reuses the same slot's resident KV (in-slot prefix reuse — the mechanism an agent's next turn
 uses), not the `--cache-ram 1536` file copy, which the boot banner says cannot hold a full-window
 state (6656 MiB) and therefore does not survive a restart or slot switch. Needle retrieval

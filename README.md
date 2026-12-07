@@ -137,20 +137,23 @@ llama-server :8080/v1   Qwen4-35B-A3B UD-IQ4_XS, --parallel 1
 ```
 
 Tool calls are executed by OpenCode directly. Context compaction runs only at a safe point
-(`deferred-compaction`, 75% of the window). See [`docs/architecture.md`](docs/architecture.md).
+(`deferred-compaction`, ~475K tokens of the 512K window). See [`docs/architecture.md`](docs/architecture.md).
 
 ## Adaptive reasoning
 
-| Policy | Thinking | Request |
-|---|---|---|
-| FAST | off | `reasoning_effort: none` + `enable_thinking: false` |
-| NORMAL | on | `thinking_budget_tokens: 8192` |
-| DEEP | on | `thinking_budget_tokens: 32768` |
+| Tier | Turn start | Continuation step | Assign when |
+|---|---:|---:|---|
+| FAST | off | off | greeting, ack, agent meta-question; no plausible tool use |
+| L0 | 4,096 | 1,024 | default for all real work |
+| L1 | 10,240 | 4,096 | "think hard/deeply/through", a named structure, or the failure gate |
+| L2 | 32,768 | 10,240 | "ultrathink", "think harder", "max effort" |
 
-DEEP needs a named cue or a failed previous turn; ambiguity stays NORMAL. Every prompt is classified afresh; upgrades are
-one-way inside a turn: FAST → NORMAL on the first tool result of the turn, NORMAL → DEEP at four tool rounds of the turn. Repeated
-reasoning is cut through `/v1/chat/completions/control`; an identical tool failure twice injects a
-"change approach" notice.
+The failure gate raises a turn to L1 on two consecutive failed tools or three identical calls, and drops it back after three
+consecutive successes. Round count is not a difficulty signal (ADR-022/023). Every prompt is classified afresh; explicit
+`reasoning_effort` / `thinking_budget_tokens` / `enable_thinking` from a user variant passes through untouched. Repeated
+reasoning is cut through `/v1/chat/completions/control`; an identical tool failure twice injects a "change approach" notice.
+Everything the plugin never rewrites (scripts, titles, compaction, direct API clients) is bounded server-side by
+`LLM_REASONING_BUDGET=2048` with a wrap-up message.
 
 Decisions are logged to `~/.local/share/opencode/adaptive-reasoning.log`. Details:
 [`config/plugins/adaptive-reasoning/README.md`](config/plugins/adaptive-reasoning/README.md).
@@ -270,8 +273,9 @@ configured with environment variables:
 | `LLM_NCMOE` | `24` | MoE layers whose experts stay in host RAM; lower = more VRAM |
 | `LLM_UBATCH` / `LLM_BATCH` | 512 / 2048 | Micro-batch / batch |
 | `LLM_KV_K` / `LLM_KV_V` | `q4_0` / `q4_0` | KV cache quantisation |
-| `LLM_MOE_CACHE_MIB` | `1024` | VRAM cache for CPU-resident experts; lower on OOM |
+| `LLM_MOE_CACHE_MIB` | `512` | VRAM cache for CPU-resident experts; lower on OOM |
 | `LLM_CACHE_RAM` | `1536` | Host-RAM cap for the idle prompt cache (MiB) |
+| `LLM_REASONING_BUDGET` | `2048` | Fallback thinking ceiling for requests the plugin never rewrites (scripts, titles, compaction) |
 | `LLM_PARALLEL` | `1` | Slots. `>1` adds `--kv-unified`; slot 0 = main agent (see Parallel mode) |
 | `LLM_THINKING` | `1` | `0` = non-thinking sampling (0.7 / 0.8) |
 | `LLM_MODEL` / `LLM_PORT` | — | Override GGUF path / port |

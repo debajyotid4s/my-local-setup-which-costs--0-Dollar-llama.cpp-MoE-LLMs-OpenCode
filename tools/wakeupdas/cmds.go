@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -191,10 +192,20 @@ func cmdStatus(args []string) error {
 			if len(fields) == 2 {
 				fmt.Printf("VRAM:      %s used / %s free\n",
 					strings.TrimSpace(fields[0]), strings.TrimSpace(fields[1]))
+				if free, ok := parseMiB(fields[1]); ok && free < 400 {
+					fmt.Printf("WARN:      free VRAM %d MiB < 400 MiB; lower LLM_MOE_CACHE_MIB or raise LLM_NCMOE\n", free)
+				}
 			}
 		}
 	}
 	return nil
+}
+
+// parseMiB reads nvidia-smi's "132 MiB" form.
+func parseMiB(s string) (int, bool) {
+	s = strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(s), "MiB"))
+	n, err := strconv.Atoi(strings.TrimSpace(s))
+	return n, err == nil
 }
 
 func fileExists(p string) bool {

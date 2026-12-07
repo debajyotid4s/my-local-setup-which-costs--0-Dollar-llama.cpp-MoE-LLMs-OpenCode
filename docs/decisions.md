@@ -309,3 +309,38 @@ Harness fact recorded for future A/Bs: `opencode run` delegates to the persisten
 service, which never sees per-run environment — the first attempt's "off" rows were invalid
 (policies still fired). Per-run env isolation requires `opencode run --standalone` (private
 server). Verified: the off runs now log exactly one line, `disabled by ADAPTIVE_REASONING_DISABLE=1`.
+
+## ADR-023 — Tiered step budgets, a server-side fallback, and compaction at 475K
+
+ADR-022 kept the controller as-is because round count looked like the only depth signal. A normal
+turn showed the opposite failure: steps 5–13 of one turn ran at 32,768 tokens, and an incoming
+explicit "off" was overridden. A warm step should decide, not re-deliberate.
+
+Tiers: FAST off; L0 4,096 start / 1,024 step; L1 10,240 / 4,096; L2 32,768 / 10,240. L1 triggers
+on "think hard/deeply/through", a named structure, a prior-turn failure, or the failure gate. L2
+needs "ultrathink", "think harder" or "max effort". The round-count gate is removed. The failure
+gate promotes to L1 on two consecutive failed tools or three identical calls; three consecutive
+successes drop a failure-driven L1 back to the prompt's base tier.
+
+A body carrying `reasoning_effort`, `thinking_budget_tokens`, `reasoning_budget_tokens` or
+`enable_thinking` is a user/agent variant and passes through verbatim; only the response tap and
+abort watchdog are attached. The template was checked live: it accepts `reasoning_effort`
+`xhigh|high|low|off` and `preserve_thinking` (default true), so explicit variants are meaningful.
+
+Everything the plugin never rewrites now has a server-side bound: `llm-up.sh` passes
+`--reasoning-budget 2048` and a wrap-up message. The CLI value is only the fallback when the
+request carries no budget (ADR-003), so plugin budgets stay authoritative. The request guard rises
+from 2 to 3 MiB: at ~477K tokens, 2 MiB rejects anything denser than 4.4 bytes/token, and a full
+window of 5.3-bytes/token prose is ~2.65 MiB.
+
+Compaction moves from 75% to 475,000/524,288, leaving ~49K tokens (about three max read pages).
+The compaction watchdog rises from 30 to 120 minutes because a cold ~475K prefill plus a summary
+decode does not fit in 30 and the old timer queued a duplicate. `LLM_MOE_CACHE_MIB` drops from
+1024 to 512 (free VRAM was 132 MiB, below the 400 MiB target). `AGENTS.global.md` now states the
+prefix and slot discipline: append-only history, no mid-session HANDOFF/AGENTS edits, retrieval at
+the tail, one request on the slot, script/subagent rules, and no subagents above ~60K tokens unless
+cache reuse is measured.
+
+Consequence: live A/B and VRAM numbers are recorded in `docs/benchmarks.md`; the tier matrix and
+fallback are verified by the plugin and launcher tests. The +512 MiB VRAM gain and the decode cost
+of the smaller MoE cache are measured, not assumed.

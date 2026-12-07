@@ -3,45 +3,51 @@
 OpenCode V2 plugin that matches Qwen4's thinking mode to the task and ends
 repetitive reasoning at runtime.
 
-Qwen4 exposes a native `enable_thinking` template switch. NORMAL and DEEP send a per-request
-`thinking_budget_tokens` (8192 / 32768) as the hard ceiling, and arm llama.cpp's `reasoning_control`, which
-lets the plugin end a stagnating reasoning block through `POST /v1/chat/completions/control`.
+Qwen4 exposes a native `enable_thinking` template switch. L0/L1/L2 send a per-request
+`thinking_budget_tokens` (4K/10K/32K at the turn start, 1K/4K/10K on later steps) as the hard
+ceiling, and arm llama.cpp's `reasoning_control`, which lets the plugin end a stagnating reasoning
+block through `POST /v1/chat/completions/control`. A turn start and a continuation step are
+deliberately different: the warm step should decide, not re-deliberate.
 
 ## Policy
 
 Classified once per user prompt (every new prompt is classified afresh), then kept for every
-tool continuation of that turn. Coding work defaults to NORMAL; a short prompt is not treated as an
+tool continuation of that turn. Coding work defaults to L0; a short prompt is not treated as an
 easy task.
 
 The classifier identifies category, not difficulty. FAST is definitional trivia only:
 greetings, acknowledgements and questions about the agent itself. Any work signal or ambiguity
-means NORMAL. DEEP requires a named positive signal — an explicit cue ("think through this",
-"is this correct"), a named structure ("security review", "root cause", "postmortem"), or a
-previous turn that ended in an error. Ambiguous work stays NORMAL.
+means L0. L1 requires a depth cue ("think hard", "think deeply", "think through", "reason step
+by step", "review this") or a named structure ("security review", "root cause", "postmortem"),
+or a previous turn that ended in an error. L2 requires an explicit max cue ("ultrathink",
+"think harder", "max effort").
 
-| Mode | Thinking | Guard |
-|---|---|---|
-| FAST | `enable_thinking: false` | off |
-| NORMAL | budget 8192 tokens | repetition: 4×160 chars in 2400 |
-| DEEP | budget 32768 tokens | repetition: 3×96 chars in 2000, 120k-char safety cap |
+| Tier | Start budget | Step budget | Guard |
+|---|---:|---:|---|
+| FAST | off | off | off |
+| L0 | 4,096 | 1,024 | repetition: 4×160 chars in 2400 |
+| L1 | 10,240 | 4,096 | repetition: 3×128 in 2000, 48k-char cap |
+| L2 | 32,768 | 10,240 | repetition: 3×96 in 2000, 120k-char cap |
 
-The DEEP character cap must stay above what the token budget can produce. It was 24k characters
-(about 6k tokens), which silently made DEEP shallower than NORMAL; a test now enforces the invariant.
+Every character cap sits above what the tier's start budget can produce; a test enforces the
+order (L0 < L1 < L2 for start and step, start > step, cap >= 3 × start).
 
 ## Mid-turn upgrade gates
 
 Depth is observed at runtime, never guessed from the prompt. Both gates are zero-inference, look only
 at the CURRENT turn (messages after the last user message) and apply to the next model request
-(an in-flight completion cannot change). Counting the whole history, as earlier versions did, promoted
-every long session to DEEP for good and made FAST impossible after the first tool call:
+(an in-flight completion cannot change). Round count is NOT a difficulty signal: a trivial fix
+can take four rounds and a hard one two (ADR-022/ADR-023).
 
-1. **FAST → NORMAL** on the first tool result in the conversation. A correctly classified FAST
+1. **FAST → L0** on the first tool result in the conversation. A correctly classified FAST
    turn never calls tools, so this means the classification was wrong by definition.
-2. **NORMAL → DEEP** at `ADAPTIVE_REASONING_TOOL_ROUNDS` (default 4) distinct tool call/result
-   pairs. Routine work resolves in 2–3 rounds; still looping at round 4 needs a reasoning pass.
+2. **L0 → L1 (failure gate)** on two consecutive failed tool calls, or three identical calls.
+   After three consecutive successful tool results a failure-driven L1 drops back to the turn's
+   base tier (usually L0).
 
-There is no downgrade gate inside a turn: thinking tokens already spent cannot be recovered. The next
-user prompt starts from its own classification, so DEEP never outlives the turn that needed it.
+There is no downgrade inside a turn beyond that failure-driven drop, because thinking tokens already
+spent cannot be recovered. The next user prompt starts from its own classification, so L1/L2 never
+outlive the turn that needed them.
 
 ## Flow
 
@@ -50,6 +56,9 @@ user prompt starts from its own classification, so DEEP never outlives the turn 
 3. `http.request` hook: only `kind=primary` on the managed provider. Rewrites
    the native JSON body: `chat_template_kwargs.enable_thinking` and
    `reasoning_control`. Compaction, title and generate requests are untouched.
+   A body that already carries `reasoning_effort`, `thinking_budget_tokens`,
+   `reasoning_budget_tokens` or `enable_thinking` is a user/agent variant and is
+   passed through verbatim (only the tap and abort watchdog are attached).
 4. `http.response` hook: wraps the body in an in-line pass-through `TransformStream` that reads the
    completion `id` and `delta.reasoning_content` and feeds the guard. Bytes are forwarded unchanged. It is
    deliberately not `response.clone()`: a tee'd body is only cancelled upstream when both branches are, so the
@@ -68,11 +77,10 @@ user prompt starts from its own classification, so DEEP never outlives the turn 
 | Variable | Default | Meaning |
 |---|---|---|
 | `ADAPTIVE_REASONING_PROVIDER` | `v100` | provider to manage; `*` = all |
-| `ADAPTIVE_REASONING_DEFAULT_MODE` | `NORMAL` | policy when no prompt was classified |
-| `ADAPTIVE_REASONING_TOOL_REPEAT` | `3` | identical consecutive tool calls before logging |
-| `ADAPTIVE_REASONING_TOOL_ROUNDS` | `4` | tool rounds before NORMAL → DEEP |
+| `ADAPTIVE_REASONING_DEFAULT_MODE` | `L0` | tier when no prompt was classified (legacy `NORMAL`/`DEEP` accepted) |
+| `ADAPTIVE_REASONING_TOOL_REPEAT` | `3` | identical consecutive calls that escalate to L1 and are logged |
 | `ADAPTIVE_REASONING_DISABLE` | unset | `1` loads the plugin but registers nothing |
-| `ADAPTIVE_REASONING_MAX_REQUEST_BYTES` | `2097152` | reject primary/compaction requests above this size (2 MiB) |
+| `ADAPTIVE_REASONING_MAX_REQUEST_BYTES` | `3145728` | reject primary/compaction requests above this size (3 MiB) |
 | `ADAPTIVE_REASONING_ABORT_GRACE_MS` | `15000` | wait for slot release after an abort before warning; `0` = off |
 | `ADAPTIVE_REASONING_ABORT_RESTART_CMD` | unset | shell command for a stuck single-slot server |
 | `ADAPTIVE_REASONING_LOG` | `~/.local/share/opencode/adaptive-reasoning.log` | decision log |

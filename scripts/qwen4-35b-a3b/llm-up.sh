@@ -37,10 +37,11 @@
 # Examples:
 #   ./llm-up.sh
 #   LLM_NCMOE=26 ./llm-up.sh
-#   LLM_NCMOE=28 LLM_MOE_CACHE_MIB=512 ./llm-up.sh  # reduce VRAM on OOM
+#   LLM_NCMOE=28 LLM_MOE_CACHE_MIB=256 ./llm-up.sh  # reduce VRAM on OOM
 #   LLM_NCMOE=22 ./llm-up.sh                        # only if RAM is tight and VRAM fits
 #   LLM_CTX=65536 ./llm-up.sh    # smaller window; fits the prompt cache
 #   LLM_MOE_CACHE_MIB=0 ./llm-up.sh
+#   LLM_REASONING_BUDGET=2048 ./llm-up.sh  # fallback ceiling for requests without a budget
 #   LLM_USE_MTP=1 ./llm-up.sh     # MTP speculative decoding (~1.3x decode)
 #   LLM_ENGRAM=0 ./llm-up.sh      # disable Engram CPU/lazy flags (debugging)
 #   LLM_MMPROJ=/path/to/mmproj-BF16.gguf ./llm-up.sh
@@ -50,13 +51,18 @@
 # Environment overrides:
 #   LLM_MODEL, LLM_SERVER, LLM_HOST, LLM_PORT
 #   LLM_CTX=524288, LLM_NCMOE=24, LLM_N_GPU_LAYERS=auto
-#   LLM_FIT_TARGET=1536 (MiB per GPU), LLM_MOE_CACHE_MIB=1024
+#   LLM_FIT_TARGET=1536 (MiB per GPU), LLM_MOE_CACHE_MIB=512
 #   LLM_CACHE_RAM=1536 (MiB), LLM_BATCH=2048, LLM_UBATCH=512
 #   LLM_KV_K=q4_0, LLM_KV_V=q4_0
 #   LLM_ENGRAM=1 (1=--lazy-mode on + -ot per_layer_token_embd=CPU, 0=off)
 #   LLM_PARALLEL=1 (slots; >1 adds --kv-unified so all slots share the LLM_CTX pool)
 #   LLM_THREADS, LLM_THREADS_BATCH
 #   LLM_THINKING=1 (1=thinking/default, 0=non-thinking)
+#   LLM_REASONING_BUDGET=2048: server-side fallback ceiling for requests that do not
+#     carry their own thinking_budget_tokens (scripts, titles, compaction, direct API
+#     clients). The plugin's per-request budgets stay authoritative (ADR-003).
+#   LLM_REASONING_BUDGET_MESSAGE: text injected before the end-of-thinking tag when
+#     the fallback budget is reached.
 #   Sampling defaults are mode-dependent (Qwen4 model card recommendations):
 #     Thinking mode (LLM_THINKING=1): temp=1.0, top_p=0.95, top_k=20, min_p=0.0
 #     Non-thinking  (LLM_THINKING=0): temp=0.7, top_p=0.8, top_k=20, min_p=0.0, presence_penalty=1.5
@@ -83,7 +89,7 @@ NCMOE="${LLM_NCMOE:-24}"
 N_GPU_LAYERS="${LLM_N_GPU_LAYERS:-auto}"
 FIT="${LLM_FIT:-off}"
 FIT_TARGET="${LLM_FIT_TARGET:-1536}"
-MOE_CACHE_MIB="${LLM_MOE_CACHE_MIB:-1024}"
+MOE_CACHE_MIB="${LLM_MOE_CACHE_MIB:-512}"
 CACHE_RAM="${LLM_CACHE_RAM:-1536}"
 BATCH="${LLM_BATCH:-2048}"
 UBATCH="${LLM_UBATCH:-512}"
@@ -121,6 +127,12 @@ else
   PRESENCE_PENALTY="${LLM_PRESENCE_PENALTY:-1.5}"
 fi
 
+# Server-side fallback for anything the plugin does not rewrite: direct API calls,
+# scripts, titles, compaction. llama.cpp only uses the CLI value when the request
+# field is -1, so the plugin's per-request budgets remain authoritative (ADR-003).
+REASONING_BUDGET="${LLM_REASONING_BUDGET:-2048}"
+REASONING_BUDGET_MESSAGE="${LLM_REASONING_BUDGET_MESSAGE:-Reasoning budget reached. Stop analysing and act: answer, or make the next tool call.}"
+
 # Default compaction threshold tracks 75% of the active context window.
 # When CTX is overridden (e.g. LLM_CTX=65536 → 49152), the informational
 # value shown in the launch summary stays consistent with what the
@@ -141,7 +153,7 @@ Build with CUDA support for sm_70 (see build instructions at the top of this fil
 
 [[ "$PARALLEL" =~ ^[1-9][0-9]*$ ]] && (( PARALLEL <= 8 )) \
   || fail "LLM_PARALLEL must be an integer from 1 to 8 (got '$PARALLEL')."
-for name in CTX NCMOE FIT_TARGET MOE_CACHE_MIB CACHE_RAM BATCH UBATCH TOP_K COMPACTION_AT; do
+for name in CTX NCMOE FIT_TARGET MOE_CACHE_MIB CACHE_RAM BATCH UBATCH TOP_K COMPACTION_AT REASONING_BUDGET; do
   value="${!name}"
   [[ "$value" =~ ^[0-9]+$ ]] || fail "$name must be a non-negative integer (got '$value')."
 done
@@ -293,6 +305,22 @@ else
   warn "--moe-cache-mib is unavailable; CPU expert GPU cache disabled."
 fi
 
+# Fallback thinking ceiling. Required for the coral path in the README diagram:
+# every request that bypasses the plugin (scripts, titles, compaction, a.py) still
+# gets a finite budget instead of unbounded thinking.
+if (( REASONING_BUDGET >= 0 )); then
+  if has_option --reasoning-budget; then
+    EXTRA+=(--reasoning-budget "$REASONING_BUDGET")
+  else
+    warn "--reasoning-budget is unavailable; requests without a budget stay unbounded. Update llama.cpp."
+  fi
+  if has_option --reasoning-budget-message; then
+    EXTRA+=(--reasoning-budget-message "$REASONING_BUDGET_MESSAGE")
+  else
+    warn "--reasoning-budget-message is unavailable; the fallback will cut thinking without a wrap-up instruction."
+  fi
+fi
+
 # Limit idle-slot/prompt-cache RAM; this is a host-RAM cap, not the live KV size.
 if has_option --cache-ram; then
   EXTRA+=(--cache-ram "$CACHE_RAM")
@@ -369,11 +397,12 @@ else
   echo "GPU layers:  $N_GPU_LAYERS | auto-fit OFF (placement is manual: NCMOE=$NCMOE)"
 fi
 echo "MoE cache:   ${MOE_CACHE_MIB} MiB (if supported)"
+echo "Think bound: fallback budget ${REASONING_BUDGET} tokens for requests without their own (plugin budgets stay authoritative)"
 echo "KV/cache:    K=$KV_K V=$KV_V; idle prompt cache capped at ${CACHE_RAM} MiB (if supported)"
 echo "Prompt cache: ~${EST_PROMPT_STATE_MIB} MiB estimated full-window state | cap ${CACHE_RAM} MiB"
 echo "Checkpoints: max ${CTX_CHECKPOINTS:-server default} per slot | every ${CHECKPOINT_EVERY:-server default} tokens (~63 MiB host RAM each)"
 echo "Batches:     batch=$BATCH | ubatch=$UBATCH | GPU-offload min batch=${OFFLOAD_MIN_BATCH:-default(32)}"
-echo "If startup fails with CUDA OOM: LLM_UBATCH=256, or LLM_NCMOE=$((NCMOE+1)), or LLM_MOE_CACHE_MIB=512"
+echo "If startup fails with CUDA OOM: LLM_UBATCH=256, or LLM_NCMOE=$((NCMOE+1)), or LLM_MOE_CACHE_MIB=256"
 echo "Threads:     decode=$THREADS (physical=$PHYS) | batch=$THREADS_BATCH (logical=$LOGICAL)"
 echo "Sampling:    temp=$TEMP top_p=$TOP_P top_k=$TOP_K min_p=$MIN_P"
 if [[ "$THINKING" == "1" ]]; then

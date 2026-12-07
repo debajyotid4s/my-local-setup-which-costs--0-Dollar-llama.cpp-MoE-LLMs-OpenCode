@@ -17,7 +17,7 @@ stack table until Phase 4 evaluation names a need.
 | Qwen4-35B-A3B UD-IQ4_XS | Only inference model |
 | llama.cpp (b12375+) | Server, `--parallel 1`, `--no-context-shift`, `--jinja` |
 | OpenCode v2 | Session orchestration, tools, plugins |
-| deferred-compaction | Safe-point context compaction at 75% |
+| deferred-compaction | Safe-point context compaction near 475K of 512K |
 | adaptive-reasoning | Per-request reasoning policy and upgrade gates |
 | Git / Docker | Change tracking / isolated untrusted execution |
 | Context7 / Playwright MCP | Phase 3: docs and browser |
@@ -25,8 +25,8 @@ stack table until Phase 4 evaluation names a need.
 ## Request path
 
 ```
-user prompt -> prompt hook: classify category (FAST/NORMAL/DEEP)
-            -> context hook: keep policy, fallback NORMAL
+user prompt -> prompt hook: classify tier (FAST/L0/L1/L2)
+            -> context hook: keep policy, fallback L0
             -> http.request: apply upgrade gates + transform body
             -> llama.cpp /v1/chat/completions (thinking budget)
             -> http.response: tap SSE, guard repetition
@@ -37,17 +37,20 @@ Tool calls never re-classify the prompt; they only feed the upgrade gates.
 
 ## Policies and gates
 
-| Policy | Thinking | Request field | Assign when |
-|---|---|---|---|
-| FAST | off | `reasoning_effort: none` | greeting, ack, agent meta-question; no plausible tool use |
-| NORMAL | on | `thinking_budget_tokens: 8192` | default for all real work |
-| DEEP | on | `thinking_budget_tokens: 32768` | named cue, named structure, or prior turn failure |
+| Tier | Thinking | Turn start | Step | Assign when |
+|---|---|---|---:|---:|---|
+| FAST | off | off | off | greeting, ack, agent meta-question; no plausible tool use |
+| L0 | on | 4,096 | 1,024 | default for all real work |
+| L1 | on | 10,240 | 4,096 | named depth cue, named structure, prior-turn failure, or the failure gate |
+| L2 | on | 32,768 | 10,240 | "ultrathink", "think harder", "max effort" |
 
-DEEP needs a positive named signal; ambiguity is NORMAL. FAST is a semantic exclusion of tool
-use. Upgrades are one-way **within a turn** (ADR-010): every prompt is classified afresh, so one
-hard task does not pin the session at DEEP. Gate 1 promotes FAST → NORMAL on the first tool
-result of the turn; Gate 2 promotes NORMAL → DEEP at four distinct tool rounds of the turn. A tool
-failing twice with the same input produces a synthetic "change approach" message.
+Ambiguity is L0. FAST is a semantic exclusion of tool use. Upgrades are one-way **within a
+turn** (ADR-010/023): every prompt is classified afresh, so one hard task does not pin the session
+at L1/L2. Gate 1 promotes FAST → L0 on the first tool result of the turn. Gate 2 is the failure
+gate: two consecutive failed tools or three identical calls promote to L1; three consecutive
+successes drop a failure-driven L1 back. Round count is not a difficulty signal. A tool failing
+twice with the same input also produces a synthetic "change approach" message. Explicit
+`reasoning_effort` / `thinking_budget_tokens` / `enable_thinking` passes through untouched.
 
 ## Memory and roles
 

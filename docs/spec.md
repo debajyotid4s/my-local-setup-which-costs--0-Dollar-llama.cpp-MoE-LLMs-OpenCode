@@ -106,67 +106,69 @@ Classifies each user prompt once, stores the policy for the session, and upgrade
 
 ### Policy definitions
 
-| Policy | Thinking | Budget | Assign when |
-| --- | --- | --- | --- |
-| FAST | Off | `reasoning_effort: none` | Greeting, ack, meta-question about the agent. No plausible tool use. If ambiguous: NORMAL. |
-| NORMAL | On | 8 192 tokens | Default for all real work: code, edits, debugging, explanations. |
-| DEEP | On | 32 768 tokens | Explicit cue ("think through", "reason step by step", "is this correct", "review this"), architecture design, security review, root-cause analysis, or prior turn ended in error or test failure. Not "this looks complex". |
+| Tier | Thinking | Turn start | Step | Assign when |
+| --- | --- | ---: | ---: | --- |
+| FAST | Off | off | off | Greeting, ack, meta-question about the agent. No plausible tool use. If ambiguous: L0. |
+| L0 | On | 4 096 | 1 024 | Default for all real work: code, edits, debugging, explanations. |
+| L1 | On | 10 240 | 4 096 | Named depth cue ("think hard/deeply/through", "review this"), named structure (architecture, security review, root cause, postmortem), or the runtime failure gate. |
+| L2 | On | 32 768 | 10 240 | Explicit max cue: "ultrathink", "think harder", "max effort". |
 
-DEEP requires a named positive signal. When in doubt, classify NORMAL. FAST is a semantic exclusion of tool use — if ambiguous in any direction, FAST is wrong.
+The tier is chosen per prompt; the start budget applies to the first request of the turn and the step budget to every
+continuation after a tool result. A warm step should decide, not re-deliberate. FAST is a semantic exclusion of tool use —
+if ambiguous in any direction, FAST is wrong. Round count is not a difficulty signal.
 
-Each policy also carries a reasoning-loop guard: a character safety cap plus a repetition detector. DEEP's cap is 120,000 characters — it must sit above what the 32,768-token budget can produce, otherwise the guard silently makes DEEP shallower than NORMAL (ADR-010). The cap is a safety limit, not an effort level; the token budget remains the real ceiling.
+Each tier also carries a reasoning-loop guard: a character safety cap plus a repetition detector. L2's cap is 120,000 characters — it must sit above what the 32,768-token start budget can produce, otherwise the guard silently makes L2 shallower than L1 (ADR-010/023). L1's cap is 48,000; L0 and FAST have no character cap. The cap is a safety limit, not an effort level; the token budget remains the real ceiling.
 
 ### Classifier (once per user prompt)
 
 ```
-1. Any DEEP signal?
-   User cue:  think through / reason step by step / why is X wrong /
-              is this correct / review this / audit this
+1. Explicit max cue?
+   ultrathink / think harder / max effort
+   -> L2
+
+2. Any L1 signal?
+   User cue:  think hard / think deeply / think through / reason step by step /
+              why is X wrong / is this correct / review this / audit this
    Task type: architecture design, security review, postmortem, root-cause
    Context:   previous turn ended in test failure or unresolved error
-   -> DEEP
+   -> L1
 
-2. All FAST conditions true?
+3. All FAST conditions true?
    - Greeting, ack, or meta-question about the agent itself
    - No plausible file, shell, or external tool need
    - Single short exchange expected
    -> FAST
 
-3. Otherwise -> NORMAL
+4. Otherwise -> L0
 ```
 
 ### Upgrade gates (at every http.request before forwarding)
 
-Upgrades are one-way **within a turn** (ADR-010). Every user prompt is classified afresh, so a session does not stay DEEP forever because of one hard task. The gates count only messages after the last user message.
+Upgrades are one-way **within a turn** (ADR-010/ADR-023). Every user prompt is classified afresh, so a session does not stay L1/L2 forever because of one hard task. The gates count only messages after the last user message.
 
-**Gate 1 — FAST to NORMAL.** Trigger: `policy === 'FAST'` and a message with `role === 'tool'` exists in the current turn. A correctly classified FAST prompt never produces a tool call; if one appears, the classification was wrong by definition.
+**Gate 1 — FAST to L0.** Trigger: `policy === 'FAST'` and a message with `role === 'tool'` exists in the current turn. A correctly classified FAST prompt never produces a tool call; if one appears, the classification was wrong by definition.
 
-**Gate 2 — NORMAL to DEEP.** Trigger: `policy === 'NORMAL'` and distinct tool-call/result pairs in the current turn >= 4. Routine work (read, edit, test) finishes in 2-3 rounds; a turn still looping at round 4 has exceeded normal complexity.
+**Gate 2 — failure gate, L0 to L1.** Trigger: two consecutive failed tool calls, or three identical calls. A failure-driven L1 drops back to the turn's base tier after three consecutive successful tool results. There is no round-count gate: a long turn is not necessarily a hard problem (ADR-022).
 
 ```typescript
-function currentTurn(messages: Message[]): Message[] {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    if (messages[i].role === 'user') return messages.slice(i + 1);
-  }
-  return messages;
+function firstRequestOfTurn(messages: Message[]): boolean {
+  return !currentTurn(messages).some(m => m.role === 'tool');
 }
-
-function applyUpgradeGates(messages: Message[], policy: Policy): Policy {
-  const turn = currentTurn(messages);
-  if (policy === 'FAST' && turn.some(m => m.role === 'tool')) return 'NORMAL';
-  if (policy === 'NORMAL' && countToolRounds(turn) >= TOOL_ROUND_THRESHOLD) return 'DEEP';
-  return policy;
-}
+// budget = firstRequest ? policy.startBudget : policy.stepBudget
 ```
 
 ### Request transform
 
 ```typescript
-function applyPolicy(req: CompletionRequest, policy: Policy): CompletionRequest {
-  switch (policy) {
-    case 'FAST':   return { ...req, reasoning_effort: 'none' };
-    case 'NORMAL': return { ...req, thinking_budget_tokens: 8_192 };
-    case 'DEEP':   return { ...req, thinking_budget_tokens: 32_768 };
+function applyPolicy(req: CompletionRequest, policy: Policy, first: boolean): CompletionRequest {
+  if (req.reasoning_effort || req.thinking_budget_tokens || req.chat_template_kwargs?.enable_thinking !== undefined) {
+    return req; // explicit user/agent variant: pass through unchanged
+  }
+  switch (policy.mode) {
+    case 'FAST': return { ...req, reasoning_effort: 'none', chat_template_kwargs: { enable_thinking: false } };
+    case 'L0':   return { ...req, thinking_budget_tokens: first ? 4_096 : 1_024 };
+    case 'L1':   return { ...req, thinking_budget_tokens: first ? 10_240 : 4_096 };
+    case 'L2':   return { ...req, thinking_budget_tokens: first ? 32_768 : 10_240 };
   }
 }
 ```
@@ -336,7 +338,7 @@ curl -sf http://127.0.0.1:8080/slots | jq '.[0].n_ctx'
 
 `opencode.json` `limit.context` must be <= `LLM_CTX` on the server. The default operating point is
 `LLM_CTX=524288` with `limit.context/input/output = 524288/458752/65536` and deferred compaction at
-393,216. Keep the three tied together; the Q4_0 KV alone costs ~5.6 KiB/token on the 10 QSA layers,
+475,000. Keep the three tied together; the Q4_0 KV alone costs ~5.6 KiB/token on the 10 QSA layers,
 so prompt states above `LLM_CACHE_RAM` are skipped and re-prefill on a slot switch. Use
 `LLM_CTX=65536` when cache reuse matters more than window size.
 
@@ -391,7 +393,7 @@ Never silently abandon unfinished work.
 
 ## Context and compaction
 
-- Compaction runs automatically at 75% context with no tool in flight.
+- Automatic compaction is off; `deferred-compaction` compacts near 475K tokens of the 512K window at a safe point (idle, no tool in flight).
 - Do not run /compact manually unless a session is near the limit and idle.
 - Use /handoff + /new only for a deliberate session reset, not routine compaction.
 ```
@@ -416,10 +418,10 @@ Acceptance: reasoning mode switches correctly per policy; upgrade gates fire on 
 
 - [ ] `config/plugins/adaptive-reasoning/index.ts` created and loaded by OpenCode
 - [ ] FAST prompt: no reasoning tokens in response (verify via server log or response metadata)
-- [ ] NORMAL prompt: `thinking_budget_tokens: 8192` in outgoing request (verify via plugin log)
-- [ ] DEEP prompt: `thinking_budget_tokens: 32768` in outgoing request
-- [ ] Gate 1: greeting classified FAST, tool call triggered mid-turn, policy upgrades to NORMAL
-- [ ] Gate 2: task with >= 4 tool rounds, policy upgrades to DEEP
+- [ ] L0 turn start: `thinking_budget_tokens: 4096`, step `1024` in outgoing requests (verify via plugin log)
+- [ ] L2 prompt: `thinking_budget_tokens: 32768` at turn start, `10240` on steps
+- [ ] Gate 1: greeting classified FAST, tool call triggered mid-turn, tier upgrades to L0
+- [ ] Gate 2: two consecutive failed tools (or 3 identical calls) upgrades the turn to L1; 3 successes drop it back
 - [ ] Reviewer reads changed files and produces findings without editing or running commands
 - [ ] `05-init-project.sh` creates `.agent/` structure, `AGENTS.md`, and `.opencode/agents/reviewer.md`
 - [ ] `config/AGENTS.global.md` updated with completion protocol from Section 10
@@ -441,7 +443,7 @@ Acceptance: performance measured against concrete tasks; tuning decisions logged
 - [ ] Single-file edit: implemented, tested, committed in < 2 min
 - [ ] Multi-file refactor: completed without manual intervention
 - [ ] Debugging task (>= 4 tool rounds): Gate 2 fires, task resolves correctly
-- [ ] Long session (> 100K tokens): compaction fires at 75%, session continues without `/new`
+- [ ] Long session (> 100K tokens): compaction fires near 475K, session continues without `/new`
 - [ ] Repeated identical failing tool call stops at 2 attempts
 - [ ] VRAM and RAM steady-state usage recorded; `LLM_NCMOE` and cache settings adjusted if needed
 - [ ] All findings logged in `docs/decisions.md`

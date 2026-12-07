@@ -8,6 +8,7 @@ import {
   hasToolResultInTurn,
   hasToolResult,
   higherPolicy,
+  budgetFor,
   policyForMode,
   POLICIES,
 } from "./reasoning-policy.ts"
@@ -26,7 +27,7 @@ test("only definitional trivia is FAST", () => {
   }
 })
 
-test("anything with work content is NORMAL, even when short", () => {
+test("anything with work content is L0, even when short", () => {
   for (const text of [
     "fix the bug",
     "add a test for parse()",
@@ -37,11 +38,11 @@ test("anything with work content is NORMAL, even when short", () => {
     "design a migration plan for the auth service",
     "why does the test fail intermittently?",
   ]) {
-    assert.equal(classifyTask(text).mode, "NORMAL", text)
+    assert.equal(classifyTask(text).mode, "L0", text)
   }
 })
 
-test("DEEP needs a named positive signal", () => {
+test("L1 needs a named depth cue or structure", () => {
   for (const text of [
     "think through this race condition",
     "reason step by step about the parser",
@@ -52,26 +53,35 @@ test("DEEP needs a named positive signal", () => {
     "find the root cause of the deadlock",
     "audit this endpoint for security issues",
   ]) {
-    assert.equal(classifyTask(text).mode, "DEEP", text)
+    assert.equal(classifyTask(text).mode, "L1", text)
   }
 })
 
-test("a failed previous turn is a DEEP signal", () => {
-  assert.equal(classifyTask("try again", { previousTurnFailed: true }).mode, "DEEP")
-  assert.equal(classifyTask("try again", { previousTurnFailed: false }).mode, "NORMAL")
+test("L2 needs an explicit max cue", () => {
+  for (const text of ["ultrathink this migration", "think harder about the race", "max effort on this design"]) {
+    assert.equal(classifyTask(text).mode, "L2", text)
+  }
 })
 
-test("empty prompts fall back to NORMAL", () => {
-  assert.equal(classifyTask("   ").mode, "NORMAL")
+test("a failed previous turn escalates to L1", () => {
+  assert.equal(classifyTask("try again", { previousTurnFailed: true }).mode, "L1")
+  assert.equal(classifyTask("try again", { previousTurnFailed: false }).mode, "L0")
+})
+
+test("empty prompts fall back to L0", () => {
+  assert.equal(classifyTask("   ").mode, "L0")
 })
 
 test("only FAST disables thinking", () => {
   assert.equal(POLICIES.FAST.thinking, false)
   assert.equal(POLICIES.FAST.reasoningControl, false)
-  assert.equal(POLICIES.NORMAL.thinking, true)
-  assert.equal(POLICIES.DEEP.thinking, true)
-  assert.ok(POLICIES.DEEP.guard.maxReasoningChars > 0)
-  assert.equal(POLICIES.NORMAL.guard.maxReasoningChars, 0)
+  for (const mode of ["L0", "L1", "L2"] as const) {
+    assert.equal(POLICIES[mode].thinking, true, mode)
+    assert.equal(POLICIES[mode].reasoningControl, true, mode)
+  }
+  assert.equal(POLICIES.L0.guard.maxReasoningChars, 0)
+  assert.ok(POLICIES.L1.guard.maxReasoningChars > 0)
+  assert.ok(POLICIES.L2.guard.maxReasoningChars > 0)
 })
 
 test("tool results and rounds are read from the request messages", () => {
@@ -88,23 +98,36 @@ test("tool results and rounds are read from the request messages", () => {
   assert.equal(countToolRounds([{ role: "user", content: "hi" }]), 0)
 })
 
-test("upgrades are one-way for the session", () => {
-  assert.equal(higherPolicy(POLICIES.DEEP, POLICIES.FAST).mode, "DEEP")
-  assert.equal(higherPolicy(POLICIES.FAST, POLICIES.NORMAL).mode, "NORMAL")
+test("upgrades are one-way within a turn", () => {
+  assert.equal(higherPolicy(POLICIES.L2, POLICIES.FAST).mode, "L2")
+  assert.equal(higherPolicy(POLICIES.FAST, POLICIES.L1).mode, "L1")
+  assert.equal(higherPolicy(POLICIES.L1, POLICIES.L1).mode, "L1")
 })
 
-test("policyForMode falls back to NORMAL", () => {
-  assert.equal(policyForMode("DEEP").mode, "DEEP")
-  assert.equal(policyForMode("nonsense" as never).mode, "NORMAL")
+test("policyForMode maps legacy names and falls back to L0", () => {
+  assert.equal(policyForMode("DEEP").mode, "L2")
+  assert.equal(policyForMode("NORMAL").mode, "L0")
+  assert.equal(policyForMode("nonsense" as never).mode, "L0")
 })
 
-test("DEEP can never reason less than NORMAL (character cap vs token budget)", () => {
-  // ~4 characters per token is the ratio the old 24k cap silently broke: it cut DEEP at
-  // ~6k tokens while NORMAL was allowed 8192.
-  const normalChars = POLICIES.NORMAL.budgetTokens! * 3
-  const cap = POLICIES.DEEP.guard.maxReasoningChars
-  assert.ok(cap === 0 || cap >= normalChars, `DEEP cap ${cap} < NORMAL allowance ${normalChars}`)
-  assert.ok(POLICIES.DEEP.budgetTokens! > POLICIES.NORMAL.budgetTokens!)
+test("tiers are ordered and every guard cap sits above its start budget", () => {
+  const order = ["L0", "L1", "L2"] as const
+  for (let i = 1; i < order.length; i += 1) {
+    const lower = POLICIES[order[i - 1]]
+    const higher = POLICIES[order[i]]
+    assert.ok(higher.startBudgetTokens! > lower.startBudgetTokens!, `${higher.mode} start`)
+    assert.ok(higher.stepBudgetTokens! > lower.stepBudgetTokens!, `${higher.mode} step`)
+  }
+  for (const mode of order) {
+    const p = POLICIES[mode]
+    assert.ok(p.startBudgetTokens! > p.stepBudgetTokens!, `${mode}: start must exceed step`)
+    const cap = p.guard.maxReasoningChars
+    assert.ok(cap === 0 || cap >= p.startBudgetTokens! * 3, `${mode} cap ${cap} too low`)
+  }
+  // FAST sends no budget; L0 start/step are the documented 4K/1K.
+  assert.equal(budgetFor(POLICIES.FAST, true), undefined)
+  assert.equal(budgetFor(POLICIES.L0, true), 4096)
+  assert.equal(budgetFor(POLICIES.L0, false), 1024)
 })
 
 test("turn helpers look only after the last user message", () => {

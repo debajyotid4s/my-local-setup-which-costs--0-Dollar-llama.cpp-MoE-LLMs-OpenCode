@@ -59,6 +59,27 @@ Never claim a test passed without its output. Never silently abandon unfinished 
 - V100 has no native bf16: use fp16 with a GradScaler, or fp32.
 - Report only metrics a run actually printed, with the command that produced them.
 
+## Prefix and slot discipline
+
+- History is append-only. Never edit `.agent/HANDOFF.md` or `AGENTS.md` mid-session (write HANDOFF at
+  handoff), and never replace history with a sliding window. A warm step costs 0.1–0.3 s of prefill; a
+  cold re-read costs minutes.
+- Keep retrieval at the tail: tool results from read/grep/glob are free, injected context at the front
+  forces a full re-prefill.
+- One request on the slot at a time. Do not start a script, a subagent, compaction or a second client
+  while a turn is running; every foreign request is a slot switch.
+
+## Scripts and subagents that call the local LLM
+
+- Any script that calls `127.0.0.1:8080` must pass `max_tokens`, a client timeout of at most 100 s, and
+  disable thinking unless it genuinely needs reasoning:
+  `extra_body={"chat_template_kwargs": {"enable_thinking": false}}`.
+- Run it as `timeout 110 python script.py`. Test one item before any loop; unbatched calls share the
+  single slot and serialise every step.
+- Subagents run in the background: end the turn after starting one, and do not start a second until it
+  returns. Use subagents (`/verify` reviewer, `explore`) only while the session is below ~60K tokens,
+  unless a measured cache check shows saved states are reused; above that a cold read costs minutes.
+
 ## Tool use discipline
 
 - Read before writing. Inspect the file or function before editing it.
@@ -79,7 +100,8 @@ Never claim a test passed without its output. Never silently abandon unfinished 
 
 ## Context and compaction
 
-- Compaction runs automatically at 75% context with no tool in flight.
+- Automatic compaction is off; `deferred-compaction` compacts at a safe point near 475K tokens of the
+  512K window (idle, no tool in flight, execution finished).
 - Do not run /compact manually unless a session is near the limit and idle.
 - Use /handoff + /new only for a deliberate session reset, not routine compaction.
 - A cold prompt above ~30K tokens costs minutes on this GPU. If a session already holds a huge

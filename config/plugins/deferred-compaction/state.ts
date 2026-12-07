@@ -67,15 +67,19 @@ export interface EventLike {
 }
 
 export const DEFAULTS: Omit<SchedulerOptions, "providerID"> = {
-  // 75% leaves ~65K tokens of headroom: a long tool loop can add tens of
-  // thousands of tokens before the turn ends and the safe point arrives.
-  thresholdRatio: 0.75,
+  // 475,000 of 524,288 leaves ~49,288 tokens (about three max read pages) for a
+  // long tool loop before the turn ends and the safe point arrives. It is late
+  // enough to avoid compacting every warm session, early enough to fit the
+  // summary request (ADR-023).
+  thresholdRatio: 475_000 / 524_288,
   prewarmRatio: 0.65,
   prewarmIdleMs: 10 * 60 * 1000,
   retryMs: 60 * 1000,
   maxBackoffSteps: 3,
   requestTimeoutMs: 5 * 60 * 1000,
-  compactionTimeoutMs: 30 * 60 * 1000,
+  // A cold 475K prefill is ~25 min plus a long summary decode. 30 min fired
+  // mid-run and queued a duplicate compaction; 120 min covers the whole request.
+  compactionTimeoutMs: 120 * 60 * 1000,
   contextLimit: 524288,
 }
 

@@ -2,15 +2,18 @@
 // a stubbed fetch, so it does not need a running llama-server.
 import test from "node:test"
 import assert from "node:assert/strict"
-import { readFileSync } from "node:fs"
+import { readFileSync, writeFileSync } from "node:fs"
 import { definition, type RuntimeContext } from "./adaptive-reasoning.ts"
 
 process.env.ADAPTIVE_REASONING_LOG = "/tmp/opencode/adaptive-reasoning-test.log"
+writeFileSync(process.env.ADAPTIVE_REASONING_LOG, "")
 
 type Handler = (event: any) => void | Promise<void>
 
 function harness() {
   const handlers: Record<string, Handler> = {}
+  const queue: any[] = []
+  let wake: (() => void) | undefined
   const ctx = {
     session: {
       hook: async (name: string, callback: Handler) => {
@@ -22,14 +25,18 @@ function harness() {
     event: {
       subscribe: ({ signal }: { signal: AbortSignal }) =>
         (async function* () {
-          await new Promise<void>((resolve) => {
-            if (signal.aborted) resolve()
-            else signal.addEventListener("abort", () => resolve(), { once: true })
-          })
+          while (!signal.aborted) {
+            if (queue.length) yield queue.shift()
+            else
+              await new Promise<void>((resolve) => {
+                wake = resolve
+                signal.addEventListener("abort", resolve, { once: true })
+              })
+          }
         })(),
     },
   } as unknown as RuntimeContext
-  return { ctx, handlers }
+  return { ctx, handlers, emit: (event: any) => { queue.push(event); wake?.(); wake = undefined } }
 }
 
 const MODEL = { providerID: "v100", id: "qwen4-35b-a3b-ud-iq4-xs" }
@@ -87,14 +94,28 @@ test("a coding prompt keeps thinking and arms control across continuations", asy
   const cleanup = await definition.setup(ctx)
   try {
     await handlers.prompt({ sessionID: "s2", prompt: { text: "fix the failing test" } })
-    for (const pass of [1, 2]) {
-      const event = { sessionID: "s2", model: MODEL, kind: "primary", request: request() }
-      await handlers["http.request"](event)
-      const body = (await event.request.json()) as any
-      assert.equal(body.chat_template_kwargs.enable_thinking, true, `pass ${pass}`)
-      assert.equal(body.reasoning_control, true, `pass ${pass}`)
-      assert.equal(body.thinking_budget_tokens, 8192, `pass ${pass}`)
+    const start = { sessionID: "s2", model: MODEL, kind: "primary", request: request() }
+    await handlers["http.request"](start)
+    const startBody = (await start.request.json()) as any
+    assert.equal(startBody.chat_template_kwargs.enable_thinking, true)
+    assert.equal(startBody.reasoning_control, true)
+    assert.equal(startBody.thinking_budget_tokens, 4096, "turn start gets the 4K budget")
+
+    const step = {
+      sessionID: "s2",
+      model: MODEL,
+      kind: "primary",
+      request: request({
+        messages: [
+          { role: "user", content: "fix the failing test" },
+          { role: "tool", content: "ok", tool_call_id: "t1" },
+        ],
+      }),
     }
+    await handlers["http.request"](step)
+    const stepBody = (await step.request.json()) as any
+    assert.equal(stepBody.chat_template_kwargs.enable_thinking, true)
+    assert.equal(stepBody.thinking_budget_tokens, 1024, "continuation gets the 1K step budget")
   } finally {
     cleanup()
   }
@@ -167,7 +188,7 @@ test("repeated reasoning ends the completion through the control endpoint", asyn
   }
 })
 
-test("Gate 1 promotes a violated FAST contract to NORMAL", async () => {
+test("Gate 1 promotes a violated FAST contract to L0", async () => {
   const { ctx, handlers } = harness()
   const cleanup = await definition.setup(ctx)
   try {
@@ -187,7 +208,7 @@ test("Gate 1 promotes a violated FAST contract to NORMAL", async () => {
     const body = (await event.request.json()) as any
     assert.equal(body.chat_template_kwargs.enable_thinking, true)
     assert.equal(body.reasoning_control, true)
-    assert.equal(body.thinking_budget_tokens, 8192)
+    assert.equal(body.thinking_budget_tokens, 1024, "a mid-turn tool result gets the step budget")
 
     const next = { sessionID: "s5", model: MODEL, kind: "primary", request: request() }
     await handlers["http.request"](next)
@@ -195,14 +216,14 @@ test("Gate 1 promotes a violated FAST contract to NORMAL", async () => {
     assert.equal(nextBody.chat_template_kwargs.enable_thinking, true)
     assert.match(
       readFileSync(process.env.ADAPTIVE_REASONING_LOG!, "utf8"),
-      /upgrade FAST -> NORMAL for s5: tool result detected/,
+      /upgrade FAST -> L0 for s5: tool result detected/,
     )
   } finally {
     cleanup()
   }
 })
 
-test("Gate 2 promotes after tool rounds and never downgrades", async () => {
+test("four tool rounds do not escalate (round count is not a difficulty signal)", async () => {
   const { ctx, handlers } = harness()
   const cleanup = await definition.setup(ctx)
   try {
@@ -222,16 +243,13 @@ test("Gate 2 promotes after tool rounds and never downgrades", async () => {
     const body = (await event.request.json()) as any
     assert.equal(body.chat_template_kwargs.enable_thinking, true)
     assert.equal(body.reasoning_control, true)
-    assert.equal(body.thinking_budget_tokens, 32768)
+    assert.equal(body.thinking_budget_tokens, 1024, "a long turn stays L0")
 
     const next = { sessionID: "s6", model: MODEL, kind: "primary", request: request() }
     await handlers["http.request"](next)
     const nextBody = (await next.request.json()) as any
     assert.equal(nextBody.chat_template_kwargs.enable_thinking, true)
-    assert.match(
-      readFileSync(process.env.ADAPTIVE_REASONING_LOG!, "utf8"),
-      /upgrade NORMAL -> DEEP for s6: 4 tool rounds/,
-    )
+    assert.equal(nextBody.thinking_budget_tokens, 4096, "a new turn starts at L0")
   } finally {
     cleanup()
   }
@@ -259,7 +277,7 @@ test("oversized primary request is rejected before the model", async () => {
   }
 })
 
-test("Gate 2 counts only the current turn, not the whole history", async () => {
+test("budget selection counts only the current turn, not the whole history", async () => {
   const { ctx, handlers } = harness()
   const cleanup = await definition.setup(ctx)
   try {
@@ -279,7 +297,7 @@ test("Gate 2 counts only the current turn, not the whole history", async () => {
     }
     await handlers["http.request"](event)
     const body = (await event.request.json()) as any
-    assert.equal(body.thinking_budget_tokens, 8192, "12 old tool results must not promote a new turn to DEEP")
+    assert.equal(body.thinking_budget_tokens, 1024, "12 old tool results must not raise the new turn's budget")
   } finally {
     cleanup()
   }
@@ -310,11 +328,11 @@ test("FAST survives old tool results in the history", async () => {
   }
 })
 
-test("a new prompt resets the policy; DEEP does not outlive its turn", async () => {
+test("a new prompt resets the tier; L2 does not outlive its turn", async () => {
   const { ctx, handlers } = harness()
   const cleanup = await definition.setup(ctx)
   try {
-    await handlers.prompt({ sessionID: "s-reset", prompt: { text: "fix the bug" } })
+    await handlers.prompt({ sessionID: "s-reset", prompt: { text: "ultrathink fix the bug" } })
     const tools = Array.from({ length: 4 }, (_, i) => ({ role: "tool", content: "ok", tool_call_id: `t${i}` }))
     const deep = {
       sessionID: "s-reset",
@@ -323,7 +341,7 @@ test("a new prompt resets the policy; DEEP does not outlive its turn", async () 
       request: request({ messages: [{ role: "user", content: "fix the bug" }, ...tools] }),
     }
     await handlers["http.request"](deep)
-    assert.equal(((await deep.request.json()) as any).thinking_budget_tokens, 32768)
+    assert.equal(((await deep.request.json()) as any).thinking_budget_tokens, 10240, "L2 continuation")
 
     await handlers.prompt({ sessionID: "s-reset", prompt: { text: "update the README" } })
     const next = {
@@ -333,7 +351,7 @@ test("a new prompt resets the policy; DEEP does not outlive its turn", async () 
       request: request({ messages: [...tools, { role: "user", content: "update the README" }] }),
     }
     await handlers["http.request"](next)
-    assert.equal(((await next.request.json()) as any).thinking_budget_tokens, 8192)
+    assert.equal(((await next.request.json()) as any).thinking_budget_tokens, 4096, "new turn returns to L0")
   } finally {
     cleanup()
   }
@@ -409,5 +427,87 @@ test("abort watchdog reports slot release and a stuck slot", async () => {
     globalThis.fetch = originalFetch
     cleanup()
     delete process.env.ADAPTIVE_REASONING_ABORT_GRACE_MS
+  }
+})
+
+test("an explicit reasoning variant passes through unchanged", async () => {
+  const { ctx, handlers } = harness()
+  const cleanup = await definition.setup(ctx)
+  try {
+    await handlers.prompt({ sessionID: "s-explicit", prompt: { text: "fix the bug" } })
+    const original = request({ messages: [], thinking_budget_tokens: 777 })
+    const event = { sessionID: "s-explicit", model: MODEL, kind: "primary", request: original }
+    await handlers["http.request"](event)
+    assert.equal(event.request, original, "the request body must not be rewritten")
+    const body = (await event.request.json()) as any
+    assert.equal(body.thinking_budget_tokens, 777)
+    assert.equal(body.reasoning_control, undefined)
+    assert.match(
+      readFileSync(process.env.ADAPTIVE_REASONING_LOG!, "utf8"),
+      /pass-through s-explicit: explicit thinking_budget_tokens/,
+    )
+  } finally {
+    cleanup()
+  }
+})
+
+test("a 13-request turn logs 4096 then 1024 x 12", async () => {
+  const { ctx, handlers } = harness()
+  const cleanup = await definition.setup(ctx)
+  try {
+    await handlers.prompt({ sessionID: "s-13", prompt: { text: "fix the bug" } })
+    const budgets: number[] = []
+    const tools: any[] = []
+    for (let i = 0; i < 13; i += 1) {
+      const event = {
+        sessionID: "s-13",
+        model: MODEL,
+        kind: "primary",
+        request: request({ messages: [{ role: "user", content: "fix the bug" }, ...tools] }),
+      }
+      await handlers["http.request"](event)
+      budgets.push(((await event.request.json()) as any).thinking_budget_tokens)
+      tools.push({ role: "tool", content: "ok", tool_call_id: `t${i}` })
+    }
+    assert.deepEqual(budgets, [4096, ...Array(12).fill(1024)])
+    const log = readFileSync(process.env.ADAPTIVE_REASONING_LOG!, "utf8")
+    assert.match(log, /request s-13: tier=L0 start budget=4096/)
+    assert.equal((log.match(/request s-13: tier=L0 step budget=1024/g) ?? []).length, 12)
+  } finally {
+    cleanup()
+  }
+})
+
+test("two failed tools escalate to L1; three successes drop back to L0", async () => {
+  const { ctx, handlers, emit } = harness()
+  const cleanup = await definition.setup(ctx)
+  const body = async (): Promise<number> => {
+    const event = {
+      sessionID: "s-fail",
+      model: MODEL,
+      kind: "primary",
+      request: request({
+        messages: [
+          { role: "user", content: "fix the bug" },
+          { role: "tool", content: "x", tool_call_id: "t1" },
+        ],
+      }),
+    }
+    await handlers["http.request"](event)
+    return ((await event.request.json()) as any).thinking_budget_tokens
+  }
+  try {
+    await handlers.prompt({ sessionID: "s-fail", prompt: { text: "fix the bug" } })
+    emit({ type: "session.execution.started", data: { sessionID: "s-fail" } })
+    emit({ type: "session.tool.failed", data: { sessionID: "s-fail", id: "1" } })
+    emit({ type: "session.tool.failed", data: { sessionID: "s-fail", id: "2" } })
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(await body(), 4096, "L1 step budget after two failures")
+
+    for (let i = 0; i < 3; i += 1) emit({ type: "session.tool.success", data: { sessionID: "s-fail", id: `s${i}` } })
+    await new Promise((r) => setTimeout(r, 50))
+    assert.equal(await body(), 1024, "back to L0 after three successes")
+  } finally {
+    cleanup()
   }
 })

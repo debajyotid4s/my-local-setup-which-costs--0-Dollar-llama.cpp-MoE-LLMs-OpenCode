@@ -22,12 +22,13 @@
 //
 // Environment:
 //   ADAPTIVE_REASONING_PROVIDER       provider to manage (default: v100; "*" = all)
-//   ADAPTIVE_REASONING_DEFAULT_MODE   FAST | NORMAL | DEEP (default: NORMAL)
-//   ADAPTIVE_REASONING_TOOL_REPEAT    identical consecutive calls to report (default: 3)
-//   ADAPTIVE_REASONING_TOOL_ROUNDS    NORMAL -> DEEP tool rounds (default: 4)
+//   ADAPTIVE_REASONING_DEFAULT_MODE   FAST | L0 | L1 | L2 (legacy NORMAL -> L0,
+//                                     DEEP -> L2; default: L0)
+//   ADAPTIVE_REASONING_TOOL_REPEAT    identical consecutive calls that escalate to L1
+//                                     and are reported (default: 3)
 //   ADAPTIVE_REASONING_DISABLE=1      load the plugin but register nothing
 //   ADAPTIVE_REASONING_MAX_REQUEST_BYTES  reject primary or compaction requests above
-//                                     this size (default: 2097152, 2 MiB)
+//                                     this size (default: 3145728, 3 MiB)
 //   ADAPTIVE_REASONING_LOG            decision log path (default:
 //                                     ~/.local/share/opencode/adaptive-reasoning.log)
 //   ADAPTIVE_REASONING_ABORT_GRACE_MS  how long to wait for llama.cpp to release the slot
@@ -46,9 +47,11 @@ import {
   type ToolTrigger,
 } from "./reasoning-loop-guard.ts"
 import {
+  POLICIES,
+  budgetFor,
   classifyTask,
-  countToolRoundsInTurn,
   hasToolResultInTurn,
+  higherPolicy,
   policyForMode,
   type ReasoningMode,
   type ReasoningPolicy,
@@ -118,6 +121,12 @@ export interface RuntimeContext {
   }
 }
 
+interface TurnState {
+  failures: number
+  successes: number
+  failureEscalated: boolean
+}
+
 interface RequestState {
   sessionID: string
   modelID: string
@@ -160,7 +169,10 @@ function positiveInt(value: string | undefined, fallback: number): number {
 
 function parseMode(value: string | undefined): ReasoningMode {
   const mode = (value ?? "").toUpperCase()
-  return mode === "FAST" || mode === "DEEP" || mode === "NORMAL" ? mode : "NORMAL"
+  if (mode === "FAST" || mode === "L0" || mode === "L1" || mode === "L2") return mode
+  // Legacy names keep old service env working.
+  if (mode === "DEEP") return "L2"
+  return "L0"
 }
 
 function authHeaders(headers: Headers): Record<string, string> {
@@ -187,8 +199,7 @@ export const definition = {
     const providerID = process.env.ADAPTIVE_REASONING_PROVIDER || "v100"
     const defaultMode = parseMode(process.env.ADAPTIVE_REASONING_DEFAULT_MODE)
     const toolRepeat = positiveInt(process.env.ADAPTIVE_REASONING_TOOL_REPEAT, 3)
-    const toolRounds = positiveInt(process.env.ADAPTIVE_REASONING_TOOL_ROUNDS, 4)
-    const maxRequestBytes = positiveInt(process.env.ADAPTIVE_REASONING_MAX_REQUEST_BYTES, 2 * 1024 * 1024)
+    const maxRequestBytes = positiveInt(process.env.ADAPTIVE_REASONING_MAX_REQUEST_BYTES, 3 * 1024 * 1024)
     const graceRaw = Number(process.env.ADAPTIVE_REASONING_ABORT_GRACE_MS)
     const abortGraceMs = Number.isFinite(graceRaw) && graceRaw >= 0 ? Math.floor(graceRaw) : 15_000
     const restartCmd = process.env.ADAPTIVE_REASONING_ABORT_RESTART_CMD || ""
@@ -201,6 +212,8 @@ export const definition = {
     }
 
     const policies = new Map<string, ReasoningPolicy>()
+    const baseTiers = new Map<string, ReasoningPolicy>()
+    const turnStates = new Map<string, TurnState>()
     const requests = new Map<string, RequestState>()
     const toolNames = new Map<string, string>()
     const toolInputs = new Map<string, unknown>()
@@ -208,6 +221,40 @@ export const definition = {
     const failureGuards = new Map<string, ToolLoopGuard>()
     const failedTurns = new Set<string>()
     const controller = new AbortController()
+
+    const turnStateFor = (sessionID: string): TurnState => {
+      let state = turnStates.get(sessionID)
+      if (!state) {
+        state = { failures: 0, successes: 0, failureEscalated: false }
+        turnStates.set(sessionID, state)
+      }
+      return state
+    }
+
+    /** Runtime failure gate: raise the current turn to L1, never above a user L2. */
+    const escalate = (sessionID: string, why: string): void => {
+      const current = policies.get(sessionID) ?? policyForMode(defaultMode)
+      const next = higherPolicy(current, POLICIES.L1)
+      if (next.mode !== current.mode) {
+        policies.set(sessionID, next)
+        log(`upgrade ${current.mode} -> ${next.mode} for ${sessionID}: ${why}`)
+      }
+      turnStateFor(sessionID).failureEscalated = true
+    }
+
+    /** Three consecutive successful tool results drop a failure-driven L1 back. */
+    const maybeDrop = (sessionID: string): void => {
+      const state = turnStateFor(sessionID)
+      if (!state.failureEscalated || state.successes < 3) return
+      const base = baseTiers.get(sessionID) ?? policyForMode(defaultMode)
+      const current = policies.get(sessionID) ?? base
+      if (current.mode !== base.mode) {
+        policies.set(sessionID, base)
+        log(`drop ${current.mode} -> ${base.mode} for ${sessionID}: 3 consecutive tool successes`)
+      }
+      state.failureEscalated = false
+      state.successes = 0
+    }
 
     await ctx.session.hook("prompt", (event) => {
       if (!event?.sessionID) return
@@ -218,7 +265,11 @@ export const definition = {
       })
       failedTurns.delete(event.sessionID)
       policies.set(event.sessionID, policy)
-      const setting = policy.reasoningEffortNone ? "effort=none" : `budget=${policy.budgetTokens}`
+      baseTiers.set(event.sessionID, policy)
+      turnStates.set(event.sessionID, { failures: 0, successes: 0, failureEscalated: false })
+      const setting = policy.reasoningEffortNone
+        ? "effort=none"
+        : `start=${policy.startBudgetTokens} step=${policy.stepBudgetTokens}`
       log(`policy ${policy.mode} for ${event.sessionID}: ${policy.reason} (${setting})`)
     })
 
@@ -227,7 +278,9 @@ export const definition = {
       (event) => {
         if (!manages(event.model.providerID)) return
         if (!policies.has(event.sessionID)) {
-          policies.set(event.sessionID, policyForMode(defaultMode))
+          const fallback = policyForMode(defaultMode)
+          policies.set(event.sessionID, fallback)
+          baseTiers.set(event.sessionID, fallback)
         }
       },
       scope,
@@ -286,43 +339,49 @@ export const definition = {
 
         let policy = policies.get(event.sessionID) ?? policyForMode(defaultMode)
         const messages = Array.isArray(body.messages) ? body.messages : []
+        // The first request of a turn gets the start budget; once a tool result is
+        // present the turn is a continuation and gets the smaller step budget.
+        const firstRequest = !hasToolResultInTurn(messages)
 
-        // Gate 1: a correctly classified FAST turn never produces a tool
-        // result. If one appears, the classification was wrong by definition.
-        if (policy.mode === "FAST" && hasToolResultInTurn(messages)) {
-          policy = policyForMode("NORMAL")
-          policies.set(event.sessionID, policy)
-          log(`upgrade FAST -> NORMAL for ${event.sessionID}: tool result detected`)
-        }
-
-        // Gate 2: routine work resolves in 2-3 rounds. Still looping at T
-        // means the task is deeper than NORMAL assumed.
-        if (policy.mode === "NORMAL") {
-          const rounds = countToolRoundsInTurn(messages)
-          if (rounds >= toolRounds) {
-            policy = policyForMode("DEEP")
-            policies.set(event.sessionID, policy)
-            log(`upgrade NORMAL -> DEEP for ${event.sessionID}: ${rounds} tool rounds`)
-          }
-        }
-
-        if (policy.reasoningEffortNone) {
-          // OpenAI-compatible reasoning_effort: none disables thinking in
-          // llama.cpp and overrides the template's default enable_thinking.
-          body.reasoning_effort = "none"
-          // On this build the template still thinks unless enable_thinking is
-          // explicitly false, even with reasoning_effort: none.
-          const template = isRecord(body.chat_template_kwargs) ? body.chat_template_kwargs : {}
-          body.chat_template_kwargs = { ...template, enable_thinking: false }
-          delete body.reasoning_control
-          delete body.thinking_budget_tokens
+        // A user/agent variant that names its own thinking settings wins. The
+        // plugin only supplies defaults; it never overrides an explicit choice.
+        const explicit = explicitReasoning(body)
+        if (explicit) {
+          log(`pass-through ${event.sessionID}: explicit ${explicit}`)
         } else {
-          const template = isRecord(body.chat_template_kwargs) ? body.chat_template_kwargs : {}
-          body.chat_template_kwargs = { ...template, enable_thinking: true }
-          delete body.reasoning_effort
-          body.reasoning_control = true
-          // Per-request safety budget. CLI --reasoning-budget is not set.
-          body.thinking_budget_tokens = policy.budgetTokens ?? 8192
+          // Gate 1 only: a correctly classified FAST turn never produces a tool
+          // result, so one appearing means the classification was wrong. Depth is
+          // NOT escalated by round count (ADR-023); the runtime failure gate does it.
+          if (policy.mode === "FAST" && hasToolResultInTurn(messages)) {
+            policy = policyForMode("L0")
+            policies.set(event.sessionID, policy)
+            log(`upgrade FAST -> L0 for ${event.sessionID}: tool result detected`)
+          }
+
+          const budget = budgetFor(policy, firstRequest)
+          if (policy.reasoningEffortNone) {
+            // OpenAI-compatible reasoning_effort: none disables thinking in
+            // llama.cpp and overrides the template's default enable_thinking.
+            body.reasoning_effort = "none"
+            // On this build the template still thinks unless enable_thinking is
+            // explicitly false, even with reasoning_effort: none.
+            const template = isRecord(body.chat_template_kwargs) ? body.chat_template_kwargs : {}
+            body.chat_template_kwargs = { ...template, enable_thinking: false }
+            delete body.reasoning_control
+            delete body.thinking_budget_tokens
+          } else {
+            const template = isRecord(body.chat_template_kwargs) ? body.chat_template_kwargs : {}
+            body.chat_template_kwargs = { ...template, enable_thinking: true }
+            delete body.reasoning_effort
+            body.reasoning_control = true
+            // Per-request budget. The launcher's --reasoning-budget is only a
+            // fallback for requests that bypass this plugin (ADR-003).
+            body.thinking_budget_tokens = budget ?? policy.stepBudgetTokens ?? 1024
+          }
+          log(
+            `request ${event.sessionID}: tier=${policy.mode} ` +
+              `${firstRequest ? "start" : "step"} budget=${budget ?? "off"}`,
+          )
         }
 
         const headers = new Headers(event.request.headers)
@@ -330,12 +389,16 @@ export const definition = {
         headers.delete("transfer-encoding")
         const url = event.request.url
         const originalSignal = event.request.signal
-        event.request = new Request(url, {
-          method: event.request.method,
-          headers,
-          body: JSON.stringify(body),
-          signal: originalSignal,
-        })
+        // An explicit variant is passed through verbatim; only the response tap
+        // and abort watchdog are attached.
+        if (!explicit) {
+          event.request = new Request(url, {
+            method: event.request.method,
+            headers,
+            body: JSON.stringify(body),
+            signal: originalSignal,
+          })
+        }
 
         const state: RequestState = {
           sessionID: event.sessionID,
@@ -408,6 +471,8 @@ export const definition = {
           switch (event.type) {
             case "session.deleted":
               policies.delete(sessionID)
+              baseTiers.delete(sessionID)
+              turnStates.delete(sessionID)
               requests.delete(sessionID)
               toolGuards.delete(sessionID)
               failureGuards.delete(sessionID)
@@ -423,6 +488,7 @@ export const definition = {
             case "session.execution.started":
               guardFor(toolGuards, sessionID, toolRepeat).reset()
               guardFor(failureGuards, sessionID, 2).reset()
+              turnStates.set(sessionID, { failures: 0, successes: 0, failureEscalated: false })
               break
             case "session.tool.input.started":
               if (typeof data.id === "string" && typeof data.name === "string") {
@@ -432,20 +498,34 @@ export const definition = {
             case "session.tool.called": {
               const name = (typeof data.id === "string" && toolNames.get(data.id)) || "unknown"
               const trigger = guardFor(toolGuards, sessionID, toolRepeat).record(name, data.input)
-              if (trigger) logTool(trigger, sessionID)
+              if (trigger) {
+                logTool(trigger, sessionID)
+                escalate(sessionID, `${trigger.tool} called ${trigger.count} times with the same input`)
+              }
               if (typeof data.id === "string") toolInputs.set(data.id, data.input)
               break
             }
-            case "session.tool.success":
+            case "session.tool.success": {
+              const state = turnStateFor(sessionID)
+              state.failures = 0
+              state.successes += 1
+              maybeDrop(sessionID)
               if (typeof data.id === "string") {
                 toolNames.delete(data.id)
                 toolInputs.delete(data.id)
               }
               break
+            }
             case "session.tool.failed": {
               const id = typeof data.id === "string" ? data.id : ""
               const name = toolNames.get(id) || "unknown"
               const trigger = guardFor(failureGuards, sessionID, 2).record(name, toolInputs.get(id))
+              const state = turnStateFor(sessionID)
+              state.failures += 1
+              state.successes = 0
+              if (state.failures >= 2) {
+                escalate(sessionID, `${state.failures} consecutive tool failures`)
+              }
               if (trigger) {
                 log(`repeated failure ${name} x${trigger.count} in ${sessionID}; stopping retries`)
                 void ctx.session.synthetic({
@@ -474,6 +554,19 @@ export const definition = {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value)
+}
+
+/**
+ * A request that already names its thinking settings is a user/agent variant:
+ * leave it untouched. Returns the field name for the log, or null.
+ */
+function explicitReasoning(body: Record<string, unknown>): string | null {
+  if (typeof body.thinking_budget_tokens === "number") return "thinking_budget_tokens"
+  if (typeof body.reasoning_budget_tokens === "number") return "reasoning_budget_tokens"
+  if (typeof body.reasoning_effort === "string") return "reasoning_effort"
+  const template = isRecord(body.chat_template_kwargs) ? body.chat_template_kwargs : {}
+  if (typeof template.enable_thinking === "boolean") return "enable_thinking"
+  return null
 }
 
 function guardFor(

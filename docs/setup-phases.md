@@ -68,7 +68,7 @@ until Phase 4 names a need.
 ## Qwen4-35B-A3B migration (2026-12-05; config done, live verification pending — models downloading)
 
 Config-side changes are in place per ADR-018: launcher (512K/Q4_0/Engram), build flags,
-download script, `opencode.json` limits, 2 MiB guard, docs. Not yet verified on the machine:
+download script, `opencode.json` limits, 3 MiB guard, docs. Not yet verified on the machine:
 
 - [x] llama.cpp ≥ b12969 builds with `-DGGML_CUDA_FORCE_MMQ=ON` and `-DGGML_CUDA_FA_QUANTS="q4_0-q4_0;q8_0-q8_0"` — build 13005; CMakeCache.txt shows `GGML_CUDA_FORCE_MMQ:BOOL=ON` and `GGML_CUDA_FA_QUANTS:STRING=q4_0-q4_0;q8_0-q8_0`
 - [x] `03-download-model.sh` fetches both shards (shard 1 ≈ 20.5 GB, shard 2 ≈ 11.5 GB) — both present: 20,516,282,464 + 11,520,258,240 bytes
@@ -78,7 +78,18 @@ download script, `opencode.json` limits, 2 MiB guard, docs. Not yet verified on 
 - [x] Qwen4 template honours `enable_thinking`; check whether `thinking_budget_tokens` is honoured (otherwise budgets are cosmetic — record in `docs/decisions.md`) — template (`/props`) references `enable_thinking` ×10 and `reasoning_effort` ×15 but no `budget*` variable; the server reads `thinking_budget_tokens` as a fallback for `reasoning_budget_tokens` (server-common.cpp:1780) and enforces it in the sampling layer. Live A/B: budget=250 → answer in 1477 tokens (914 reasoning chars); no budget → all 3000 tokens spent reasoning, no answer. Budgets are real — see ADR-021
 - [ ] sampling live: thinking temp 1.0; non-thinking 0.7/0.8 + presence_penalty 1.5 — thinking half observed live (`Sampling: temp=1.0 top_p=0.95 top_k=20 min_p=0.0`); non-thinking defaults still only source-verified (`llm-up.sh:61-62`), needs an `LLM_THINKING=0` boot
 - [ ] VRAM/RAM at 512K: KV ≈ 2.81 GiB (Q4_0), `LLM_NCMOE=24` placement tuned, free VRAM ≥ 400 MiB idle — idle observed 15871/16384 (513 free) and `--n-cpu-moe 24` in argv; KV figure still to be isolated in the bench run
-- [ ] a long session compacts at 393,216 without the 2 MiB guard rejecting the summary request
+- [ ] a long session compacts at 475,000 without the 3 MiB guard rejecting the summary request
 - [x] `wakeupdas check` fully green after `wakeupdas install` (rebuild >= b12969, config redeployed) — `wakeupdas up` reports "checks passed (9/9)"; build 13005; deployed `~/.config/opencode/opencode.json` byte-identical to `config/opencode.json`
 - [x] `wakeupdas up` live E2E: connected summary shows model id + ctx 524288 + `✓ wired`,
       simple logs on screen, `wakeupdas stop` from a second terminal shuts down cleanly — E2E 2026-12-05/06
+
+## Tiered budgets and 475K compaction (2026-12-07, ADR-023)
+
+- [x] Tier matrix (FAST/L0/L1/L2), start/step budgets, failure gate, explicit-variant pass-through — policy 12/12, controller 15/15
+- [x] `LLM_REASONING_BUDGET=2048` + wrap-up message in `llm-up.sh` and the Docker CMD (fallback only)
+- [x] Request guard 3 MiB; compaction 475,000/524,288; watchdog 120 min — state 20/20, plugin 4/4
+- [x] `LLM_MOE_CACHE_MIB=512`; wakeupdas warns below 400 MiB free and prints the `up` discipline notice — `go test ./...` ok
+- [x] AGENTS.global.md: prefix/slot/script/subagent rules
+- [ ] Live fallback A/B: raw request without a budget answers in <120 s, `predicted_n <= ~2300`
+- [ ] `bench-context.sh 131072`: free VRAM >= 400 MiB with the smaller MoE cache
+- [ ] `bench-agents.sh`: verify 5/5 both conditions; on/off ratio <= 1.5 on t1,t2,t4,t5 (record in benchmarks.md)

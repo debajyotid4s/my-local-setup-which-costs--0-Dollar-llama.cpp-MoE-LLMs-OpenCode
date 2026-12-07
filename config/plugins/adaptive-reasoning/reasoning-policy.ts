@@ -6,13 +6,14 @@
 // by the two upgrade gates in adaptive-reasoning.ts.
 //
 // FAST   definitional trivia with no plausible tool use
-// NORMAL default for everything with real work content
-// DEEP   only a named positive signal (user cue, task structure, or a failed
-//        previous turn). Ambiguity falls back to NORMAL.
+// L0     default for everything with real work content (start 4K, step 1K)
+// L1     named depth cue or structure, or the runtime failure gate (10K / 4K)
+// L2     explicit "ultrathink" / "think harder" / max cue (32K / 10K)
+// Ambiguity falls back to L0. Round count is not a difficulty signal (ADR-023).
 //
 // No OpenCode imports: tests load this file directly with tsx.
 
-export type ReasoningMode = "FAST" | "NORMAL" | "DEEP"
+export type ReasoningMode = "FAST" | "L0" | "L1" | "L2"
 
 export interface GuardLimits {
   /** Safety cap on reasoning characters per request; 0 disables the cap. */
@@ -35,8 +36,10 @@ export interface ReasoningPolicy {
   reason: string
   /** FAST: send reasoning_effort: none instead of the template switch. */
   reasoningEffortNone?: boolean
-  /** NORMAL/DEEP: per-request safety budget in tokens. */
-  budgetTokens?: number
+  /** First request of a turn (no tool result yet). */
+  startBudgetTokens?: number
+  /** Continuation step (at least one tool result in the current turn). */
+  stepBudgetTokens?: number
 }
 
 const NO_GUARD: GuardLimits = {
@@ -46,25 +49,33 @@ const NO_GUARD: GuardLimits = {
   repeatWindow: 0,
 }
 
-const NORMAL_GUARD: GuardLimits = {
+const L0_GUARD: GuardLimits = {
   maxReasoningChars: 0,
   repeatMinLength: 160,
   repeatCount: 4,
   repeatWindow: 2400,
 }
 
-const DEEP_GUARD: GuardLimits = {
-  // A safety limit, not an effort level. It must sit ABOVE what the token budget
-  // can produce (32768 tokens is roughly 130k characters), otherwise the guard
-  // silently turns DEEP into something shallower than NORMAL (8192 tokens, no
-  // character cap). 120k characters keeps DEEP >= NORMAL for every tokenizer ratio
-  // seen on this model; the token budget remains the real ceiling.
+const L1_GUARD: GuardLimits = {
+  // Above the 10,240-token start budget (~41k characters at 4 chars/token).
+  maxReasoningChars: 48_000,
+  repeatMinLength: 128,
+  repeatCount: 3,
+  repeatWindow: 2000,
+}
+
+const L2_GUARD: GuardLimits = {
+  // Above the 32,768-token start budget (~130k characters). The token budget is
+  // the real ceiling; this only stops a runaway before the budget is reached.
   maxReasoningChars: 120_000,
   repeatMinLength: 96,
   repeatCount: 3,
   repeatWindow: 2000,
 }
 
+// Tier matrix (ADR-023). The start budget is for the first request of a turn;
+// continuation steps get a smaller ceiling because the history is warm and the
+// step should decide, not re-deliberate.
 export const POLICIES: Record<ReasoningMode, ReasoningPolicy> = {
   FAST: {
     mode: "FAST",
@@ -74,22 +85,32 @@ export const POLICIES: Record<ReasoningMode, ReasoningPolicy> = {
     reason: "definitional trivia, no tool use",
     reasoningEffortNone: true,
   },
-  NORMAL: {
-    mode: "NORMAL",
+  L0: {
+    mode: "L0",
     thinking: true,
     reasoningControl: true,
-    guard: NORMAL_GUARD,
-    reason: "default policy for work content",
-    budgetTokens: 8192,
+    guard: L0_GUARD,
+    reason: "default tier for work content",
+    startBudgetTokens: 4096,
+    stepBudgetTokens: 1024,
   },
-  DEEP: {
-    mode: "DEEP",
+  L1: {
+    mode: "L1",
     thinking: true,
     reasoningControl: true,
-    guard: DEEP_GUARD,
-    reason: "explicit reasoning cue or prior turn failure",
-    // DEEP may use the full 32K output cap.
-    budgetTokens: 32768,
+    guard: L1_GUARD,
+    reason: "named depth cue, structure, or failure gate",
+    startBudgetTokens: 10_240,
+    stepBudgetTokens: 4096,
+  },
+  L2: {
+    mode: "L2",
+    thinking: true,
+    reasoningControl: true,
+    guard: L2_GUARD,
+    reason: "ultrathink / think harder / max cue",
+    startBudgetTokens: 32_768,
+    stepBudgetTokens: 10_240,
   },
 }
 
@@ -105,15 +126,30 @@ const AGENT_META =
 const WORK =
   /\b(?:fix|debug|test|tests|implement|write|edit|change|update|add|remove|delete|create|refactor|run|check|read|open|find|search|build|install|commit|merge|repo|file|directory|function|class|api|error|bug)\b|```|`[^`]+`|\b[\w./-]+\.(?:ts|tsx|js|jsx|py|go|rs|c|cc|cpp|h|hpp|java|kt|sh|bash|json|ya?ml|toml|md)\b/i
 
-// DEEP requires a named signal. No "this looks complex" heuristics.
-const DEEP_CUE =
-  /\b(?:think (?:through|about|carefully|step by step)|reason step by step|why is this wrong|is this correct|are you sure|double.?check|review this|audit this)\b/i
+// L2 requires an explicit "max" cue. No "this looks complex" heuristics.
+const L2_CUE =
+  /\b(?:ultrathink|think harder|think really hard|max(?:imum)? (?:effort|thinking))\b/i
 
-const DEEP_STRUCTURE =
+// L1: a named depth cue or a named structure. It applies to the turn start;
+// continuation steps then use L1's smaller step budget.
+const L1_CUE =
+  /\b(?:think hard|think deeply|think through|think carefully|reason step by step|review this|audit this|is this correct|why (?:is|was) (?:this|it) wrong|double.?check)\b/i
+
+const L1_STRUCTURE =
   /\b(?:architecture|multi-system|cross-system|security review|security audit|correctness review|design review|postmortem|root cause)\b/i
 
-export function policyForMode(mode: ReasoningMode): ReasoningPolicy {
-  return POLICIES[mode] ?? POLICIES.NORMAL
+export function policyForMode(mode: ReasoningMode | string): ReasoningPolicy {
+  const key = String(mode ?? "").toUpperCase()
+  // Legacy names stay accepted for ADAPTIVE_REASONING_DEFAULT_MODE.
+  if (key === "NORMAL") return POLICIES.L0
+  if (key === "DEEP") return POLICIES.L2
+  return POLICIES[key as ReasoningMode] ?? POLICIES.L0
+}
+
+/** The budget for this request: start of turn vs continuation step. */
+export function budgetFor(policy: ReasoningPolicy, firstRequest: boolean): number | undefined {
+  if (policy.reasoningEffortNone) return undefined
+  return firstRequest ? policy.startBudgetTokens : policy.stepBudgetTokens
 }
 
 export interface ClassifyOptions {
@@ -123,12 +159,13 @@ export interface ClassifyOptions {
 
 export function classifyTask(text: string, options: ClassifyOptions = {}): ReasoningPolicy {
   const trimmed = (text ?? "").trim()
-  if (!trimmed) return POLICIES.NORMAL
+  if (!trimmed) return POLICIES.L0
 
   const compact = trimmed.toLowerCase().replace(/\s+/g, " ")
 
-  if (options.previousTurnFailed === true) return POLICIES.DEEP
-  if (DEEP_CUE.test(compact) || DEEP_STRUCTURE.test(compact)) return POLICIES.DEEP
+  if (options.previousTurnFailed === true) return POLICIES.L1
+  if (L2_CUE.test(compact)) return POLICIES.L2
+  if (L1_CUE.test(compact) || L1_STRUCTURE.test(compact)) return POLICIES.L1
 
   // Agent meta-questions may contain words like "files" or "edit" but ask for
   // no work; they are retrospective and need no tool.
@@ -136,7 +173,7 @@ export function classifyTask(text: string, options: ClassifyOptions = {}): Reaso
     return POLICIES.FAST
   }
 
-  return POLICIES.NORMAL
+  return POLICIES.L0
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -183,7 +220,7 @@ export function countToolRoundsInTurn(messages: readonly unknown[]): number {
   return countToolRounds(currentTurn(messages))
 }
 
-const RANK: Record<ReasoningMode, number> = { FAST: 0, NORMAL: 1, DEEP: 2 }
+const RANK: Record<ReasoningMode, number> = { FAST: 0, L0: 1, L1: 2, L2: 3 }
 
 /**
  * Upgrades are one-way WITHIN a turn: a gate never returns to a lower mode. A new user

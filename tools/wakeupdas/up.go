@@ -247,6 +247,7 @@ func printConnected(port string, took time.Duration, logPath string) {
 		fmt.Printf("  log       %s\n", logPath)
 	}
 	fmt.Println("  watching for warnings/errors only — Ctrl+C or `wakeupdas stop` (any terminal) to stop")
+	fmt.Println("  do not: edit HANDOFF.md/AGENTS.md mid-session, @-attach big files, or run scripts/subagents during a turn")
 }
 
 // serverLoading: an llama-server for this port exists (maybe not bound yet),
