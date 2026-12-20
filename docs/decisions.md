@@ -465,3 +465,21 @@ rendered, so older middle requests rely on the checkpoint summary.
 Goal reminders cost a few hundred tokens per 32K. The warm-up uses a side request's worth of GPU time after every turn.
 OpenCode 2.6 adds native `warming` and new auto-compaction behaviour; re-check both against these plugins before
 upgrading from 2.4.5.
+
+## ADR-027 — Two always-rules: 200-line code files and a README note per task
+
+Context: the owner wants every project the agent touches to stay readable and every piece of work to leave a record.
+A local model tends to grow one file without limit, and findings from research turns vanish at compaction or at the end
+of a session.
+
+Decision: `config/AGENTS.global.md` opens with two rules that apply in every project.
+- Any code file the agent creates stays at or under 200 physical lines. New code for an existing large file goes into
+  a new module. Generated files, lock files, data, fixtures and Markdown are exempt.
+- Every change, finding or research leaves a note at `docs/notes/YYYY-MM-DD-<topic>.md` (under 40 lines: What, Why,
+  Findings, Files, Verify, Open), written before the task is reported done.
+
+The Close step of the working loop and `/verify` check both rules, and `/verify` reports each as MET or NOT MET.
+
+Risks: these are prompt rules with no mechanical gate, so a long session can drift; `/verify` catches it after the fact.
+A plugin that refuses writes over 200 lines would be a new component and waits for evidence that the rules are ignored.
+Notes live in the project's `docs/`, which is committed, unlike `.agent/`.

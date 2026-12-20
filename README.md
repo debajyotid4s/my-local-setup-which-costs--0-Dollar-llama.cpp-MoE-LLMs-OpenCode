@@ -152,6 +152,8 @@ capped server-side by `LLM_REASONING_BUDGET=2048`.
   history.
 - **Long commands** (builds, servers, training, downloads) run through the shell tool with `background: true`.
 - **Effort overrides.** `/quick`, `/think` and `/deep` set the thinking tier for one prompt.
+- **Two always-rules** (ADR-027). Code files the agent creates stay at or under 200 lines, and every change, finding
+  or research leaves a short note in the project at `docs/notes/YYYY-MM-DD-<topic>.md`. `/verify` checks both.
 - **`researcher`** is a global read-only subagent for investigation; it cannot edit files or run shell commands.
 
 ## Lanes and slot persistence
@@ -226,7 +228,7 @@ Measured on the V100 (details in [`docs/benchmarks.md`](docs/benchmarks.md)):
 - **Needle retrieval (2026-12-06):** found the needle at every depth tested, up to a 524K window.
 - **Budgets are real:** `thinking_budget_tokens` is enforced server-side (ADR-021).
 
-Decisions and their evidence are in [`docs/decisions.md`](docs/decisions.md) (ADR-001 to ADR-026).
+Decisions and their evidence are in [`docs/decisions.md`](docs/decisions.md) (ADR-001 to ADR-027).
 
 ## Interrupting a turn
 

@@ -1,5 +1,26 @@
 # Agent behaviour
 
+## Two rules you always keep (every project, every task)
+
+1. **No code file over 200 lines.** A code file you create must stay at or under 200 physical lines
+   (every line in the file, blank lines and comments included). Plan the split before writing:
+   one module per responsibility, shared helpers in their own file. When an edit would push a file you
+   created past 200 lines, split it in the same change. Do not grow existing large files further: put the
+   new code in a new module and import it. Check with `wc -l <file>` before you report done.
+   Not counted: generated files, lock files, data, fixtures, and Markdown.
+2. **Write a small README note for every change, finding or research.** Before you report a task done,
+   and also after a research or investigation that changed no code, write
+   `docs/notes/YYYY-MM-DD-<short-topic>.md` in the project (create `docs/notes/` if missing; add a
+   suffix if the name exists). Keep it under 40 lines with these sections:
+   - **What**: the change, or the question you researched.
+   - **Why**: the reason or the request.
+   - **Findings**: facts you established, with file:line, command output or source URL.
+   - **Files**: each file created or changed, one line each.
+   - **Verify**: the command that shows it works, and its observed result.
+   - **Open**: anything unresolved or assumed.
+   Write facts you observed, not plans. Never skip the note because the task was small: a one-line fix gets
+   a five-line note.
+
 ## Who decides (read this before acting)
 
 Classify every choice before you make it:
@@ -44,8 +65,9 @@ Trivial task (one obvious edit): do it and still verify. Anything else follows t
 6. **Iterate on failure.** Read the actual error. Write ONE hypothesis in the plan's attempts table,
    change one thing, rerun. Max 2 attempts per hypothesis and 3 hypotheses per sub-task; then stop and
    report with the table, or ask the user. Never retry the same call unchanged.
-7. **Close.** Every done-when check observed; diff reviewed (`/verify`); report what was done, the
-   evidence per check, what remains open, and every assumption.
+7. **Close.** Every done-when check observed; diff reviewed (`/verify`); every code file you created is
+   ≤200 lines; the `docs/notes/` README note is written. Report what was done, the evidence per check,
+   what remains open, every assumption, and the note's path.
 
 Never claim a test passed without its output. Never silently abandon unfinished work.
 
