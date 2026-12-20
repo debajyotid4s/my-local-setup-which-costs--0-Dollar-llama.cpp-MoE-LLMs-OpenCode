@@ -13,10 +13,25 @@
 //   DEFERRED_COMPACTION_PROVIDER   provider to manage (default: v100; "*" = all,
 //                                  safe only when every provider reports
 //                                  uncached input + cache.read like llama.cpp)
-//   DEFERRED_COMPACTION_THRESHOLD  threshold ratio (default: 0.75)
+//   DEFERRED_COMPACTION_THRESHOLD  threshold ratio (default: 0.875)
 //   DEFERRED_COMPACTION_PREWARM    prewarm ratio (default: 0.65)
 //   DEFERRED_COMPACTION_IDLE_MS    idle window before prewarm (default: 600000)
 //   DEFERRED_COMPACTION_POLL_MS    timer resolution (default: 15000)
+//   CONTEXT_ANCHOR=0               disable the goal anchor and task ledger (anchor.ts)
+//   CONTEXT_ANCHOR_STRIDE          tokens between goal reminders (default: 32768; 0 = off)
+//   CONTEXT_ANCHOR_DIR             ledger directory (default: ~/.local/share/opencode/context-anchor)
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs"
+import { homedir } from "node:os"
+import { join } from "node:path"
+import {
+  anchorMessages,
+  COMPACTION_RULES,
+  normalizeLedger,
+  recordPrompt,
+  scanFiles,
+  seedGoal,
+  type Ledger,
+} from "./anchor.ts"
 import { CompactionScheduler, type EventLike } from "./state.ts"
 
 interface SessionRef {
@@ -29,10 +44,32 @@ interface ModelRef {
   limit?: { context?: number }
 }
 
+interface RequestEvent {
+  readonly sessionID: string
+  readonly model: { providerID: string; id: string }
+  messages: unknown[]
+}
+
+interface PromptEvent {
+  readonly sessionID: string
+  prompt: { text?: string }
+}
+
+type Hook = {
+  (name: "prompt", callback: (event: PromptEvent) => void | Promise<void>): Promise<unknown>
+  (
+    name: "context" | "compaction",
+    callback: (event: RequestEvent) => void | Promise<void>,
+    options?: { providerID?: string },
+  ): Promise<unknown>
+}
+
 export interface PluginContext {
   session: {
     get(input: { sessionID: string }): Promise<SessionRef | undefined>
     compact(input: { sessionID: string }): Promise<unknown>
+    /** Absent in old tests: the anchor is then off. */
+    hook?: Hook
   }
   model: {
     list(): Promise<readonly ModelRef[]>
@@ -47,6 +84,62 @@ const num = (value: string | undefined, fallback: number): number => {
   return Number.isFinite(n) && n > 0 ? n : fallback
 }
 
+const strideDefault = 32_768
+
+/** Goal anchor and task ledger (anchor.ts, ADR-026). */
+async function installAnchor(hook: Hook, providerID: string): Promise<void> {
+  const dir = process.env.CONTEXT_ANCHOR_DIR || join(homedir(), ".local", "share", "opencode", "context-anchor")
+  const strideRaw = Number(process.env.CONTEXT_ANCHOR_STRIDE)
+  const strideTokens = Number.isFinite(strideRaw) && strideRaw >= 0 ? Math.floor(strideRaw) : strideDefault
+  const scope = providerID === "*" ? undefined : { providerID }
+  const ledgers = new Map<string, Ledger>()
+  const pathOf = (sessionID: string) => join(dir, `${sessionID.replace(/[^A-Za-z0-9_-]/g, "_")}.json`)
+
+  const load = (sessionID: string): Ledger => {
+    let ledger = ledgers.get(sessionID)
+    if (ledger) return ledger
+    try {
+      ledger = normalizeLedger(JSON.parse(readFileSync(pathOf(sessionID), "utf8")))
+    } catch {
+      ledger = normalizeLedger(undefined)
+    }
+    ledgers.set(sessionID, ledger)
+    return ledger
+  }
+  const save = (sessionID: string): void => {
+    try {
+      mkdirSync(dir, { recursive: true })
+      const file = pathOf(sessionID)
+      writeFileSync(`${file}.tmp`, JSON.stringify(ledgers.get(sessionID), null, 1))
+      renameSync(`${file}.tmp`, file)
+    } catch (error) {
+      console.log(`[context-anchor] could not save ledger for ${sessionID}: ${String(error)}`)
+    }
+  }
+
+  await hook("prompt", (event) => {
+    if (!event?.sessionID || typeof event.prompt?.text !== "string") return
+    if (recordPrompt(load(event.sessionID), event.prompt.text)) save(event.sessionID)
+  })
+
+  const anchor = (event: RequestEvent, compaction: boolean) => {
+    if (!Array.isArray(event.messages)) return
+    const ledger = load(event.sessionID)
+    let dirty = seedGoal(ledger, event.messages)
+    dirty = scanFiles(ledger, event.messages) || dirty
+    const result = anchorMessages(event.messages, ledger, { strideTokens, ledgerPath: pathOf(event.sessionID) })
+    if (result.frozen || dirty) save(event.sessionID)
+    if (compaction) {
+      // At the tail, never in the system prompt: the compaction request must keep
+      // the main conversation's prefix to reuse slot 0's KV cache.
+      event.messages.push({ role: "system", content: [{ type: "text", text: COMPACTION_RULES }] })
+    }
+  }
+  await hook("context", (event) => anchor(event, false), scope)
+  await hook("compaction", (event) => anchor(event, true), scope)
+  console.log(`[context-anchor] active (stride=${strideTokens} tokens, ledgers in ${dir})`)
+}
+
 export const definition = {
   id: "deferred-compaction",
 
@@ -57,7 +150,7 @@ export const definition = {
 
     const scheduler = new CompactionScheduler({
       providerID,
-      thresholdRatio: num(process.env.DEFERRED_COMPACTION_THRESHOLD, 475_000 / 524_288),
+      thresholdRatio: num(process.env.DEFERRED_COMPACTION_THRESHOLD, 0.875),
       prewarmRatio: num(process.env.DEFERRED_COMPACTION_PREWARM, 0.65),
       prewarmIdleMs: num(process.env.DEFERRED_COMPACTION_IDLE_MS, 10 * 60 * 1000),
     })
@@ -167,6 +260,8 @@ export const definition = {
         }
       }
     })()
+
+    if (process.env.CONTEXT_ANCHOR !== "0" && ctx.session.hook) await installAnchor(ctx.session.hook, providerID)
 
     const timer = setInterval(() => void pump(), pollMs)
     console.log(`[deferred-compaction] active (provider=${providerID}, poll=${pollMs}ms)`)

@@ -3,10 +3,19 @@
 import test from "node:test"
 import assert from "node:assert/strict"
 import { readFileSync, writeFileSync } from "node:fs"
-import { definition, type RuntimeContext } from "./adaptive-reasoning.ts"
+import { definition, WARM_PROMPT, type RuntimeContext } from "./adaptive-reasoning.ts"
 
 process.env.ADAPTIVE_REASONING_LOG = "/tmp/opencode/adaptive-reasoning-test.log"
 writeFileSync(process.env.ADAPTIVE_REASONING_LOG, "")
+
+// Hermetic by default: a llama-server running on :8080 must not leak into the
+// tests through slot routing. Tests that need /props or /slots stub fetch themselves.
+const liveFetch = globalThis.fetch
+globalThis.fetch = (async (input: any, init?: any) => {
+  const url = String(input instanceof Request ? input.url : input)
+  if (url.endsWith("/props") || url.endsWith("/slots")) return new Response("", { status: 404 })
+  return liveFetch(input, init)
+}) as typeof fetch
 
 type Handler = (event: any) => void | Promise<void>
 
@@ -72,7 +81,7 @@ async function waitFor(check: () => boolean, timeout = 1000): Promise<void> {
   }
 }
 
-test("FAST disables thinking and leaves reasoning control off", async () => {
+test("FAST keeps the template's thinking flag and uses a zero budget (prefix cache stays valid)", async () => {
   const { ctx, handlers } = harness()
   const cleanup = await definition.setup(ctx)
   try {
@@ -80,10 +89,10 @@ test("FAST disables thinking and leaves reasoning control off", async () => {
     const event = { sessionID: "s1", model: MODEL, kind: "primary", request: request() }
     await handlers["http.request"](event)
     const body = (await event.request.json()) as any
-    assert.equal(body.reasoning_effort, "none")
-    assert.equal(body.chat_template_kwargs.enable_thinking, false)
-    assert.equal(body.reasoning_control, undefined)
-    assert.equal(body.thinking_budget_tokens, undefined)
+    assert.equal(body.reasoning_effort, undefined)
+    assert.equal(body.chat_template_kwargs.enable_thinking, true, "false would rewrite the system header")
+    assert.equal(body.reasoning_control, true)
+    assert.equal(body.thinking_budget_tokens, 0)
   } finally {
     cleanup()
   }
@@ -115,7 +124,7 @@ test("a coding prompt keeps thinking and arms control across continuations", asy
     await handlers["http.request"](step)
     const stepBody = (await step.request.json()) as any
     assert.equal(stepBody.chat_template_kwargs.enable_thinking, true)
-    assert.equal(stepBody.thinking_budget_tokens, 1024, "continuation gets the 1K step budget")
+    assert.equal(stepBody.thinking_budget_tokens, 2048, "continuation gets the 2K step budget")
   } finally {
     cleanup()
   }
@@ -136,6 +145,61 @@ test("auxiliary requests are left untouched", async () => {
   }
 })
 
+test("/btw side question gets a short budget and the idle main slot", async () => {
+  const { ctx, handlers } = harness()
+  ;(ctx.session as any).get = async () => ({ parentID: undefined })
+  const cleanup = await definition.setup(ctx)
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async (input: any) => {
+    const url = String(input)
+    if (url.endsWith("/props")) return new Response(JSON.stringify({ total_slots: 2 }), { status: 200 })
+    if (url.endsWith("/slots"))
+      return new Response(JSON.stringify([{ id: 0, is_processing: false }, { id: 1, is_processing: false }]), {
+        status: 200,
+      })
+    return new Response("", { status: 404 })
+  }) as typeof fetch
+  try {
+    const history = [
+      { role: "system", content: "sys" },
+      { role: "user", content: "fix the parser" },
+      { role: "assistant", content: "done" },
+    ]
+    const btw = {
+      sessionID: "s-btw",
+      model: MODEL,
+      kind: "generate",
+      request: request({
+        messages: [
+          ...history,
+          { role: "user", content: "The user is asking a quick side question about the conversation so far.\nwhich file?" },
+        ],
+      }),
+    }
+    await handlers["http.request"](btw)
+    const body = (await btw.request.json()) as any
+    assert.equal(body.id_slot, 0, "an idle main lane serves the side question from its prefix cache")
+    assert.equal(body.thinking_budget_tokens, 1024)
+    assert.equal(body.chat_template_kwargs.enable_thinking, true)
+    assert.deepEqual(body.messages.slice(0, 3), history, "the replayed prefix is not changed")
+
+    // Another generate (not /btw) gets only the pin.
+    const other = {
+      sessionID: "s-btw",
+      model: MODEL,
+      kind: "generate",
+      request: request({ messages: [...history, { role: "user", content: "judge the goal" }] }),
+    }
+    await handlers["http.request"](other)
+    const otherBody = (await other.request.json()) as any
+    assert.equal(otherBody.id_slot, 0)
+    assert.equal(otherBody.thinking_budget_tokens, undefined)
+  } finally {
+    globalThis.fetch = originalFetch
+    cleanup()
+  }
+})
+
 test("repeated reasoning ends the completion through the control endpoint", async () => {
   const { ctx, handlers } = harness()
   const cleanup = await definition.setup(ctx)
@@ -143,6 +207,8 @@ test("repeated reasoning ends the completion through the control endpoint", asyn
   const calls: Array<{ url: string; body: any }> = []
 
   globalThis.fetch = (async (input: any, init?: any) => {
+    // A server without /props: slot routing stays off and is not recorded here.
+    if (String(input).endsWith("/props")) return new Response("", { status: 404 })
     calls.push({ url: String(input), body: JSON.parse(String(init?.body ?? "{}")) })
     return new Response(JSON.stringify({ success: true }), { status: 200 })
   }) as typeof fetch
@@ -208,7 +274,7 @@ test("Gate 1 promotes a violated FAST contract to L0", async () => {
     const body = (await event.request.json()) as any
     assert.equal(body.chat_template_kwargs.enable_thinking, true)
     assert.equal(body.reasoning_control, true)
-    assert.equal(body.thinking_budget_tokens, 1024, "a mid-turn tool result gets the step budget")
+    assert.equal(body.thinking_budget_tokens, 2048, "a mid-turn tool result gets the step budget")
 
     const next = { sessionID: "s5", model: MODEL, kind: "primary", request: request() }
     await handlers["http.request"](next)
@@ -243,7 +309,7 @@ test("four tool rounds do not escalate (round count is not a difficulty signal)"
     const body = (await event.request.json()) as any
     assert.equal(body.chat_template_kwargs.enable_thinking, true)
     assert.equal(body.reasoning_control, true)
-    assert.equal(body.thinking_budget_tokens, 1024, "a long turn stays L0")
+    assert.equal(body.thinking_budget_tokens, 2048, "a long turn stays L0")
 
     const next = { sessionID: "s6", model: MODEL, kind: "primary", request: request() }
     await handlers["http.request"](next)
@@ -297,7 +363,7 @@ test("budget selection counts only the current turn, not the whole history", asy
     }
     await handlers["http.request"](event)
     const body = (await event.request.json()) as any
-    assert.equal(body.thinking_budget_tokens, 1024, "12 old tool results must not raise the new turn's budget")
+    assert.equal(body.thinking_budget_tokens, 2048, "12 old tool results must not raise the new turn's budget")
   } finally {
     cleanup()
   }
@@ -321,8 +387,8 @@ test("FAST survives old tool results in the history", async () => {
     }
     await handlers["http.request"](event)
     const body = (await event.request.json()) as any
-    assert.equal(body.reasoning_effort, "none")
-    assert.equal(body.chat_template_kwargs.enable_thinking, false)
+    assert.equal(body.thinking_budget_tokens, 0, "still FAST: a tool result from an earlier turn does not upgrade it")
+    assert.equal(body.chat_template_kwargs.enable_thinking, true)
   } finally {
     cleanup()
   }
@@ -451,7 +517,7 @@ test("an explicit reasoning variant passes through unchanged", async () => {
   }
 })
 
-test("a 13-request turn logs 4096 then 1024 x 12", async () => {
+test("a 13-request turn logs 4096 then 2048 x 12", async () => {
   const { ctx, handlers } = harness()
   const cleanup = await definition.setup(ctx)
   try {
@@ -469,10 +535,10 @@ test("a 13-request turn logs 4096 then 1024 x 12", async () => {
       budgets.push(((await event.request.json()) as any).thinking_budget_tokens)
       tools.push({ role: "tool", content: "ok", tool_call_id: `t${i}` })
     }
-    assert.deepEqual(budgets, [4096, ...Array(12).fill(1024)])
+    assert.deepEqual(budgets, [4096, ...Array(12).fill(2048)])
     const log = readFileSync(process.env.ADAPTIVE_REASONING_LOG!, "utf8")
     assert.match(log, /request s-13: tier=L0 start budget=4096/)
-    assert.equal((log.match(/request s-13: tier=L0 step budget=1024/g) ?? []).length, 12)
+    assert.equal((log.match(/request s-13: tier=L0 step budget=2048/g) ?? []).length, 12)
   } finally {
     cleanup()
   }
@@ -506,8 +572,153 @@ test("two failed tools escalate to L1; three successes drop back to L0", async (
 
     for (let i = 0; i < 3; i += 1) emit({ type: "session.tool.success", data: { sessionID: "s-fail", id: `s${i}` } })
     await new Promise((r) => setTimeout(r, 50))
-    assert.equal(await body(), 1024, "back to L0 after three successes")
+    assert.equal(await body(), 2048, "back to L0 after three successes")
   } finally {
+    cleanup()
+  }
+})
+
+test("slot routing pins root turns to slot 0 and subagents/titles to a side slot", async () => {
+  const { ctx, handlers } = harness()
+  ;(ctx.session as any).get = async ({ sessionID }: { sessionID: string }) =>
+    sessionID === "child" ? { parentID: "root" } : { parentID: undefined }
+  const originalFetch = globalThis.fetch
+  let propsCalls = 0
+  globalThis.fetch = (async (input: any) => {
+    if (String(input).endsWith("/props")) {
+      propsCalls++
+      return new Response(JSON.stringify({ total_slots: 2 }), { status: 200 })
+    }
+    return new Response("{}", { status: 200 })
+  }) as typeof fetch
+  const cleanup = await definition.setup(ctx)
+  try {
+    const send = async (sessionID: string, kind: string, body: Record<string, unknown> = { messages: [] }) => {
+      const event = { sessionID, model: MODEL, kind, request: request(body) }
+      await handlers["http.request"](event)
+      return JSON.parse(await event.request.text())
+    }
+    await handlers.prompt({ sessionID: "root", prompt: { text: "fix the failing test" } })
+    const root = await send("root", "primary")
+    assert.equal(root.id_slot, 0)
+    assert.equal(root.thinking_budget_tokens, 4096, "the reasoning policy still applies")
+    assert.equal((await send("root", "compaction")).id_slot, 0)
+    assert.equal((await send("child", "primary")).id_slot, 1)
+    const title = await send("root", "title", { messages: [], max_tokens: 32 })
+    assert.equal(title.id_slot, 1)
+    assert.equal(title.thinking_budget_tokens, undefined, "titles get no reasoning policy")
+    // Explicit variants keep their thinking settings verbatim but are still pinned.
+    const explicit = await send("root", "primary", { messages: [], reasoning_effort: "high" })
+    assert.equal(explicit.id_slot, 0)
+    assert.equal(explicit.reasoning_effort, "high")
+    assert.equal(explicit.thinking_budget_tokens, undefined)
+    // A caller-chosen slot is never overridden.
+    assert.equal((await send("child", "primary", { messages: [], id_slot: 0 })).id_slot, 0)
+    assert.equal(propsCalls, 1, "/props is cached")
+  } finally {
+    globalThis.fetch = originalFetch
+    cleanup()
+  }
+})
+
+test("ADAPTIVE_REASONING_SLOT_ROUTING=0 leaves bodies unpinned", async () => {
+  process.env.ADAPTIVE_REASONING_SLOT_ROUTING = "0"
+  const { ctx, handlers } = harness()
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () => new Response(JSON.stringify({ total_slots: 2 }), { status: 200 })) as typeof fetch
+  const cleanup = await definition.setup(ctx)
+  try {
+    await handlers.prompt({ sessionID: "r", prompt: { text: "fix it" } })
+    const event = { sessionID: "r", model: MODEL, kind: "primary", request: request() }
+    await handlers["http.request"](event)
+    assert.equal(JSON.parse(await event.request.text()).id_slot, undefined)
+  } finally {
+    delete process.env.ADAPTIVE_REASONING_SLOT_ROUTING
+    globalThis.fetch = originalFetch
+    cleanup()
+  }
+})
+
+test("past-turn reasoning is dropped from every request that replays the session (ADR-026)", async () => {
+  const { ctx, handlers } = harness()
+  const cleanup = await definition.setup(ctx)
+  try {
+    await handlers.prompt({ sessionID: "s-pt", prompt: { text: "fix the failing test" } })
+    for (const kind of ["primary", "compaction", "generate"]) {
+      const event = { sessionID: "s-pt", model: MODEL, kind, request: request() }
+      await handlers["http.request"](event)
+      const body = (await event.request.json()) as any
+      assert.equal(body.chat_template_kwargs?.preserve_thinking, false, `${kind} scrubs past thinking`)
+    }
+    // A caller that sets preserve_thinking itself keeps its choice.
+    const own = {
+      sessionID: "s-pt",
+      model: MODEL,
+      kind: "primary",
+      request: request({ chat_template_kwargs: { preserve_thinking: true } }),
+    }
+    await handlers["http.request"](own)
+    assert.equal(((await own.request.json()) as any).chat_template_kwargs.preserve_thinking, true)
+  } finally {
+    cleanup()
+  }
+})
+
+test("ADAPTIVE_REASONING_PRESERVE_THINKING=1 keeps past reasoning", async () => {
+  process.env.ADAPTIVE_REASONING_PRESERVE_THINKING = "1"
+  const { ctx, handlers } = harness()
+  const cleanup = await definition.setup(ctx)
+  try {
+    await handlers.prompt({ sessionID: "s-keep", prompt: { text: "fix the failing test" } })
+    const event = { sessionID: "s-keep", model: MODEL, kind: "primary", request: request() }
+    await handlers["http.request"](event)
+    assert.equal(((await event.request.json()) as any).chat_template_kwargs.preserve_thinking, undefined)
+  } finally {
+    delete process.env.ADAPTIVE_REASONING_PRESERVE_THINKING
+    cleanup()
+  }
+})
+
+test("idle warm-up: a 1-token generate on the main slot after a root turn ends", async () => {
+  process.env.ADAPTIVE_REASONING_WARM_DELAY_MS = "0"
+  const { ctx, handlers, emit } = harness()
+  const prompts: string[] = []
+  ;(ctx.session as any).get = async () => ({ parentID: undefined })
+  ;(ctx.session as any).generate = async (input: { sessionID: string; prompt: string }) => {
+    prompts.push(input.prompt)
+    // OpenCode replays the session and appends the prompt as a user message.
+    const event = {
+      sessionID: input.sessionID,
+      model: MODEL,
+      kind: "generate",
+      request: request({
+        messages: [{ role: "user", content: "fix it" }, { role: "user", content: input.prompt }],
+        tools: [{ type: "function", function: { name: "read" } }],
+      }),
+    }
+    await handlers["http.request"](event)
+    warmBodies.push(await event.request.json())
+  }
+  const warmBodies: any[] = []
+  const cleanup = await definition.setup(ctx)
+  try {
+    await handlers.prompt({ sessionID: "s-warm", prompt: { text: "fix the failing test" } })
+    await handlers["http.request"]({ sessionID: "s-warm", model: MODEL, kind: "primary", request: request() })
+    emit({ type: "session.execution.succeeded", data: { sessionID: "s-warm" } })
+    await waitFor(() => warmBodies.length === 1)
+    assert.equal(prompts[0], WARM_PROMPT)
+    const body = warmBodies[0]
+    assert.equal(body.max_tokens, 1)
+    assert.equal(body.chat_template_kwargs.enable_thinking, true)
+    assert.equal(body.chat_template_kwargs.preserve_thinking, false)
+    assert.equal(body.tools.length, 1, "tools stay: they are part of the rendered prefix")
+
+    // A session that never sent a managed primary request is not warmed.
+    emit({ type: "session.execution.succeeded", data: { sessionID: "s-other" } })
+    await new Promise((r) => setTimeout(r, 30))
+    assert.equal(warmBodies.length, 1)
+  } finally {
+    delete process.env.ADAPTIVE_REASONING_WARM_DELAY_MS
     cleanup()
   }
 })

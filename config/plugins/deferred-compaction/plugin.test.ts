@@ -116,3 +116,41 @@ test("manages every provider when set to *", async (t) => {
   await h.wait()
   assert.deepEqual(h.compactions, ["ses_cloud"])
 })
+
+test("context anchor: ledger persisted, checkpoint anchored, compaction rules at the tail", async (t) => {
+  const { mkdtempSync, readFileSync, rmSync } = await import("node:fs")
+  const { tmpdir } = await import("node:os")
+  const { join } = await import("node:path")
+  const dir = mkdtempSync(join(tmpdir(), "anchor-"))
+  process.env.CONTEXT_ANCHOR_DIR = dir
+  const hooks = new Map<string, { cb: (e: any) => any; options?: any }>()
+  const h = harness()
+  h.ctx.session.hook = async (name: string, cb: any, options?: any) => void hooks.set(name, { cb, options })
+  const cleanup = await start(h)
+  t.after(async () => {
+    h.stop()
+    await cleanup?.()
+    delete process.env.CONTEXT_ANCHOR_DIR
+    rmSync(dir, { recursive: true, force: true })
+  })
+  assert.deepEqual([...hooks.keys()].sort(), ["compaction", "context", "prompt"])
+  assert.deepEqual(hooks.get("context")!.options, { providerID: "v100" })
+
+  hooks.get("prompt")!.cb({ sessionID: "ses_a", prompt: { text: "effort:deep build the Go CLI" } })
+  const saved = JSON.parse(readFileSync(join(dir, "ses_a.json"), "utf8"))
+  assert.equal(saved.goal, "build the Go CLI")
+
+  const event = {
+    sessionID: "ses_a",
+    model: { providerID: "v100", id: "m" },
+    messages: [{ id: "cp", role: "user", content: [{ type: "text", text: "<conversation-checkpoint>\nsum" }] }],
+  }
+  hooks.get("context")!.cb(event)
+  assert.match(event.messages[0].content.at(-1)!.text, /<task-ledger>[\s\S]*> build the Go CLI/)
+  assert.equal(event.messages.length, 1)
+
+  const compaction = { ...event, messages: [{ role: "user", content: "build the Go CLI" }] as any[] }
+  hooks.get("compaction")!.cb(compaction)
+  assert.equal(compaction.messages.at(-1).role, "system")
+  assert.match(compaction.messages.at(-1).content[0].text, /only when a tool result/)
+})

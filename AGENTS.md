@@ -1,15 +1,18 @@
 # Repository guide for agents and contributors
 
-This repo installs and configures a local coding agent: llama.cpp + Ornith-1.5-35B-A3B + OpenCode,
+This repo installs and configures a local coding agent: llama.cpp + Qwen4-35B-A3B (UD-IQ4_XS, 256K context) + OpenCode,
 with an adaptive-reasoning controller and file-based memory. The full design is in
 [`docs/spec.md`](docs/spec.md); status is tracked in [`docs/setup-phases.md`](docs/setup-phases.md).
 
 ## Invariants
 
-- **One model.** No second model. `--parallel 1` is the default; `LLM_PARALLEL=N` (with `--kv-unified`) is opt-in, slot 0 stays
-  with the main agent, and `deliberate` pins to slots 1..N-1 (ADR-013).
-- **Adaptive reasoning owns thinking.** FAST/NORMAL/DEEP policies and the two upgrade gates live in
-  `config/plugins/adaptive-reasoning/`. Do not also set `--reasoning-budget` in the launcher.
+- **One model, two lanes.** No second model. `LLM_PARALLEL=2` is the default (ADR-025): one `--kv-unified` pool of
+  `LLM_CTX + LLM_SIDE_CTX`, each slot capped at `LLM_CTX`, `--no-cache-idle-slots`. Slot 0 is the main session; the
+  adaptive-reasoning slot router pins subagents, titles and generate calls to slots 1..N-1, and `deliberate` pins there
+  too (ADR-013). `LLM_PARALLEL=1` restores the single slot.
+- **Adaptive reasoning owns thinking.** FAST/L0/L1/L2 tiers, the upgrade gates and the `effort:` override live in
+  `config/plugins/adaptive-reasoning/`. The launcher's `--reasoning-budget` is only the `LLM_REASONING_BUDGET`
+  fallback for requests the plugin never rewrites (ADR-023); do not use it to set per-request budgets.
 - **Compaction is safe-point only.** `compaction.auto: false`; `deferred-compaction` decides.
 - **Memory is files.** `HANDOFF.md` is rewritten at handoff (≤60 lines); `SCRATCH.md` is append-only.
 - **No new components** outside the stack in `docs/spec.md` until a phase evaluation names a need.
@@ -17,20 +20,20 @@ with an adaptive-reasoning controller and file-based memory. The full design is 
 ## Commands
 
 ```bash
-./scripts/01-install-deps.sh
-./scripts/02-build-llama-cpp.sh
-./scripts/03-download-model.sh                 # defaults: bartowski/Ornith IQ4_XS
-./scripts/04-install-opencode-config.sh
-./scripts/05-init-project.sh /path/to/project
-./scripts/06-install-docker-isolation.sh       # optional, prompts for sudo
-./scripts/qwen4-35b-a3b/llm-up.sh         # start, dedicated terminal
-./scripts/qwen4-35b-a3b/llm-stop.sh       # never Ctrl+C
-cd tools/wakeupdas && go build -o wakeupdas . && install wakeupdas ~/.local/bin/
-./tools/wakeupdas/wakeupdas check        # preflight; wakeupdas install to fix
+cd tools/wakeupdas && go build -o wakeupdas . && install wakeupdas ~/.local/bin/   # the only CLI (Go, stdlib)
+wakeupdas check                  # preflight; `wakeupdas install` runs only the failing steps
+wakeupdas deps                   # apt packages, hf CLI, OpenCode
+wakeupdas build                  # llama.cpp; detects the compute capability, refuses mismatched CUDA
+wakeupdas download               # defaults: unsloth/Qwen4-35B-A3B-GGUF UD-IQ4_XS
+wakeupdas deploy [--fresh]       # config/ -> ~/.config/opencode (--fresh: delete shipped files first)
+wakeupdas init /path/to/project
+wakeupdas isolation              # optional, prompts for sudo
+wakeupdas up                     # fresh config deploy, then start; dedicated terminal (`--print`: plan only, `--no-deploy`: keep config)
+wakeupdas stop                   # never Ctrl+C
 ```
 
-Every launcher knob is an env var; see the README table. `02` detects the GPU compute capability
-and refuses mismatched CUDA versions.
+Every launcher knob is an `LLM_*` env var; see the README table. There are no shell scripts: the Go CLI replaced
+them (ADR-026), and plugins stay TypeScript.
 
 ## Where things live
 
@@ -46,7 +49,8 @@ and refuses mismatched CUDA versions.
 | `config/plugins/session-control/` | `/stop` command (opt-in install) |
 | `config/project-templates/` | Project `AGENTS.md`, `HANDOFF.md`, `opencode.json` skeletons |
 | `docs/` | Spec, architecture, decisions, phase checklist |
-| `scripts/` | Install, build, download, config, project init, Docker isolation, launch |
+| `tools/wakeupdas/` | Go CLI: install, build, download, deploy, project init, isolation, launch, benchmarks |
+| `scripts/bench-tasks/` | Benchmark task fixtures (prompts, seed code, Python checkers) |
 
 ## Testing
 
@@ -55,10 +59,12 @@ cd config/plugins/adaptive-reasoning
 npx -y tsx reasoning-policy.test.ts
 npx -y tsx reasoning-loop-guard.test.ts
 npx -y tsx adaptive-reasoning.test.ts
+npx -y tsx slot-router.test.ts
+cd ../deferred-compaction && npx -y tsx state.test.ts && npx -y tsx plugin.test.ts
 cd ../deliberate && npx -y tsx deliberate.test.ts
 cd ../decision-gate && npx -y tsx decision-gate.test.ts
 cd ../../tools/wakeupdas && go test ./...
 ```
 
-`deferred-compaction` tests are documented in its README. After a design change, update
+After a design change, update
 `docs/decisions.md`; after a phase check passes, update `docs/setup-phases.md`.

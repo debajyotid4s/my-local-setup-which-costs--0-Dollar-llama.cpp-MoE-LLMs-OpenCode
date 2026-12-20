@@ -17,7 +17,7 @@ logprobs; it is what turns "ask instead of guess" from a request into a mechanis
 
 ## Requirements
 
-Needs parallel slots: start the server with `LLM_PARALLEL=4 ./llm-up.sh` (see the README, Parallel mode).
+Needs parallel slots: start the server with `LLM_PARALLEL=4 wakeupdas up` (see the README, Parallel mode).
 Slot 0 stays with the main agent. The paths are pinned with `id_slot` to slots 1..N-1, so the main
 conversation's KV state is never evicted. With one slot the tool refuses (running there would overwrite the main
 cache and force a full re-prefill); `DELIBERATE_ALLOW_SINGLE_SLOT=1` overrides that for short sessions.

@@ -13,14 +13,18 @@ import (
 	"time"
 )
 
-// step maps failed checks to the script that fixes them, in README order.
+// step maps failed checks to the wakeupdas command that fixes them, in README order.
 // Shared by `install` (fix only) and `up` (fix then start) so the two
 // commands can never disagree about what a failure means.
 type step struct {
 	name   string
 	check  string
-	script string
+	cmd    string // wakeupdas subcommand
 	needed bool
+}
+
+var stepFuncs = map[string]func([]string) error{
+	"deps": cmdDeps, "build": cmdBuild, "download": cmdDownload, "deploy": cmdDeploy,
 }
 
 func stepsFor(checks []Check) []step {
@@ -31,16 +35,16 @@ func stepsFor(checks []Check) []step {
 		}
 	}
 	return []step{
-		{"dependencies", "deps/opencode", "01-install-deps.sh", failed["deps"] || failed["opencode"] || failed["build-deps"]},
-		{"llama.cpp build", "llama-server", "02-build-llama-cpp.sh", failed["llama-server"] || failed["gpu"]},
-		{"model download", "model", "03-download-model.sh", failed["model"]},
-		{"OpenCode config", "config", "04-install-opencode-config.sh", failed["config"]},
+		{"dependencies", "deps/opencode", "deps", failed["deps"] || failed["opencode"] || failed["build-deps"]},
+		{"llama.cpp build", "llama-server", "build", failed["llama-server"] || failed["gpu"]},
+		{"model download", "model", "download", failed["model"]},
+		{"OpenCode config", "config", "deploy", failed["config"]},
 	}
 }
 
 // runNeededSteps prints "keep" for satisfied steps (matching requirements are
-// never touched) and runs the script for failed ones. Returns whether any
-// script ran.
+// never touched) and runs the fixing command for failed ones. Returns whether
+// any step ran.
 func runNeededSteps(root string, checks []Check, dryRun bool) (bool, error) {
 	any := false
 	for _, s := range stepsFor(checks) {
@@ -50,12 +54,12 @@ func runNeededSteps(root string, checks []Check, dryRun bool) (bool, error) {
 		}
 		any = true
 		if dryRun {
-			fmt.Printf("would run scripts/%s\n", s.script)
+			fmt.Printf("would run wakeupdas %s\n", s.cmd)
 			continue
 		}
-		fmt.Printf("\n==> running scripts/%s\n", s.script)
-		if err := runScript(root, s.script); err != nil {
-			return any, err
+		fmt.Printf("\n==> running wakeupdas %s\n", s.cmd)
+		if err := stepFuncs[s.cmd](nil); err != nil {
+			return any, fmt.Errorf("%s: %w", s.cmd, err)
 		}
 	}
 	return any, nil
@@ -94,14 +98,6 @@ func cmdInstall(args []string) error {
 	}
 	fmt.Println("\ninstall complete: all required checks passed")
 	return nil
-}
-
-func cmdStop(args []string) error {
-	root, err := findRoot()
-	if err != nil {
-		return err
-	}
-	return runScript(root, "qwen4-35b-a3b/llm-stop.sh", args...)
 }
 
 func serverRunning() bool {
@@ -146,6 +142,9 @@ func fetchNCtx(port string) int {
 }
 
 func cmdStatus(args []string) error {
+	if len(args) > 0 && (args[0] == "-w" || args[0] == "--watch") {
+		return watchStatus()
+	}
 	port := serverPort()
 	client := &http.Client{Timeout: 3 * time.Second}
 
@@ -168,15 +167,7 @@ func cmdStatus(args []string) error {
 	if nctx := fetchNCtx(port); nctx > 0 {
 		fmt.Printf("context:   %d tokens\n", nctx)
 	}
-	if resp, err := client.Get("http://127.0.0.1:" + port + "/slots"); err == nil {
-		var slots []slotInfo
-		if json.NewDecoder(resp.Body).Decode(&slots) == nil {
-			for _, s := range slots {
-				fmt.Printf("           slot %d: n_ctx=%d n_past=%d\n", s.ID, s.NCtx, s.NPast)
-			}
-		}
-		resp.Body.Close()
-	}
+	printSlotActivity("http://127.0.0.1:" + port)
 	fmt.Printf("opencode:  %s\n", wiringStatus(opencodeConfigPath(), port, id))
 
 	if srv := envOr("LLM_SERVER", homeDir()+"/llama.cpp/build/bin/llama-server"); fileExists(srv) {

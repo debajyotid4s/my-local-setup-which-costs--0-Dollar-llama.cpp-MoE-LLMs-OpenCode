@@ -11,6 +11,7 @@ import {
   budgetFor,
   policyForMode,
   POLICIES,
+  effortOverride,
 } from "./reasoning-policy.ts"
 
 test("only definitional trivia is FAST", () => {
@@ -55,6 +56,28 @@ test("L1 needs a named depth cue or structure", () => {
   ]) {
     assert.equal(classifyTask(text).mode, "L1", text)
   }
+})
+
+test("substantial task categories start at L1", () => {
+  for (const text of [
+    "investigate why the cache misses on restart",
+    "research the options for streaming parsers",
+    "rename this helper across the codebase",
+    "migrate from jest to vitest",
+    "there is a memory leak in the worker pool",
+    "fix the flaky test in ci",
+  ]) {
+    assert.equal(classifyTask(text).mode, "L1", text)
+  }
+})
+
+test("a leading effort tag overrides every other signal", () => {
+  assert.equal(classifyTask("effort:l2 rename x to y").mode, "L2")
+  assert.equal(classifyTask("effort: high fix the typo").mode, "L2")
+  assert.equal(classifyTask("effort:l1 hi").mode, "L1")
+  assert.equal(classifyTask("effort:fast ultrathink the design").mode, "FAST")
+  assert.equal(classifyTask("effort:l0 investigate the leak", { previousTurnFailed: true }).mode, "L0")
+  assert.equal(effortOverride("set effort:l2 later"), undefined, "only a leading tag counts")
 })
 
 test("L2 needs an explicit max cue", () => {
@@ -124,10 +147,12 @@ test("tiers are ordered and every guard cap sits above its start budget", () => 
     const cap = p.guard.maxReasoningChars
     assert.ok(cap === 0 || cap >= p.startBudgetTokens! * 3, `${mode} cap ${cap} too low`)
   }
-  // FAST sends no budget; L0 start/step are the documented 4K/1K.
+  // FAST sends no budget; L0 start/step are the documented 4K/2K, L1 12K/4K.
   assert.equal(budgetFor(POLICIES.FAST, true), undefined)
   assert.equal(budgetFor(POLICIES.L0, true), 4096)
-  assert.equal(budgetFor(POLICIES.L0, false), 1024)
+  assert.equal(budgetFor(POLICIES.L0, false), 2048)
+  assert.equal(budgetFor(POLICIES.L1, true), 12_288)
+  assert.equal(budgetFor(POLICIES.L1, false), 4096)
 })
 
 test("turn helpers look only after the last user message", () => {

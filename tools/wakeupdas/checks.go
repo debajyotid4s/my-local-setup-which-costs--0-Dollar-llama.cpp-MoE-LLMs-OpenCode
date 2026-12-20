@@ -74,7 +74,7 @@ func sourceRoot() string {
 }
 
 func isRepoRoot(dir string) bool {
-	_, err1 := os.Stat(filepath.Join(dir, "scripts", "01-install-deps.sh"))
+	_, err1 := os.Stat(filepath.Join(dir, "tools", "wakeupdas", "go.mod"))
 	_, err2 := os.Stat(filepath.Join(dir, "config", "opencode.json"))
 	return err1 == nil && err2 == nil
 }
@@ -83,7 +83,7 @@ func isRepoRoot(dir string) bool {
 func findRoot() (string, error) {
 	if v := os.Getenv("WAKEUPDAS_ROOT"); v != "" {
 		if !isRepoRoot(v) {
-			return "", fmt.Errorf("WAKEUPDAS_ROOT=%s is not a repo root (missing scripts/ or config/)", v)
+			return "", fmt.Errorf("WAKEUPDAS_ROOT=%s is not a repo root (missing tools/wakeupdas/ or config/)", v)
 		}
 		return filepath.Clean(v), nil
 	}
@@ -107,7 +107,7 @@ func findRoot() (string, error) {
 	return "", fmt.Errorf("repo root not found from %s; run inside the repo or set WAKEUPDAS_ROOT", wd)
 }
 
-// lookPath finds a tool on PATH with a fallback to ~/.local/bin (where 01
+// lookPath finds a tool on PATH with a fallback to ~/.local/bin (where deps
 // installs user-local binaries), so a minimal PATH gives no false negatives.
 func lookPath(tool string) (string, bool) {
 	if p, err := exec.LookPath(tool); err == nil {
@@ -178,7 +178,7 @@ func checkModel() Check {
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 		return Check{Name: "model", OK: false, Required: true,
 			Detail: fmt.Sprintf("directory missing: %s", dir),
-			Fix:    "scripts/03-download-model.sh (or set LLM_MODEL_DIR)"}
+			Fix:    "wakeupdas download (or set LLM_MODEL_DIR)"}
 	}
 	p1, s1, ok1 := findGGUF(dir, "00001-of")
 	p2, s2, ok2 := findGGUF(dir, "00002-of")
@@ -186,13 +186,13 @@ func checkModel() Check {
 	case !ok1 || !ok2:
 		return Check{Name: "model", OK: false, Required: true,
 			Detail: fmt.Sprintf("shard(s) missing under %s (need *00001-of* and *00002-of* .gguf)", dir),
-			Fix:    "scripts/03-download-model.sh"}
+			Fix:    "wakeupdas download"}
 	case s1 < minShard1 || s2 < minShard2:
 		return Check{Name: "model", OK: false, Required: true,
 			Detail: fmt.Sprintf("shard too small: %s=%.2f GB (need >= %.0f GB), %s=%.2f GB (need >= %.0f GB)",
 				filepath.Base(p1), float64(s1)/1e9, float64(minShard1)/1e9,
 				filepath.Base(p2), float64(s2)/1e9, float64(minShard2)/1e9),
-			Fix: "re-run scripts/03-download-model.sh (it resumes)"}
+			Fix: "re-run wakeupdas download (it resumes)"}
 	}
 	return Check{Name: "model", OK: true, Required: true,
 		Detail: fmt.Sprintf("%s (%.1f GB) + shard 2 (%.1f GB)", p1, float64(s1)/1e9, float64(s2)/1e9)}
@@ -204,12 +204,12 @@ func checkLlamaServer() Check {
 	if err != nil || st.IsDir() {
 		return Check{Name: "llama-server", OK: false, Required: true,
 			Detail: fmt.Sprintf("binary missing: %s", srv),
-			Fix:    "scripts/02-build-llama-cpp.sh"}
+			Fix:    "wakeupdas build"}
 	}
 	if st.Mode()&0111 == 0 {
 		return Check{Name: "llama-server", OK: false, Required: true,
 			Detail: fmt.Sprintf("not executable: %s", srv),
-			Fix:    "scripts/02-build-llama-cpp.sh"}
+			Fix:    "wakeupdas build"}
 	}
 	out, _ := exec.Command(srv, "--version").CombinedOutput()
 	build, hasBuild := parseBuild(string(out))
@@ -221,15 +221,15 @@ func checkLlamaServer() Check {
 	case !hasBuild:
 		return Check{Name: "llama-server", OK: false, Required: true,
 			Detail: fmt.Sprintf("could not parse build number from: %s", firstLine(string(out))),
-			Fix:    "scripts/02-build-llama-cpp.sh"}
+			Fix:    "wakeupdas build"}
 	case build < minLlamaBuild:
 		return Check{Name: "llama-server", OK: false, Required: true,
 			Detail: fmt.Sprintf("build %d < %d: no Qwen4 support (PR #33626)", build, minLlamaBuild),
-			Fix:    "scripts/02-build-llama-cpp.sh (git pull + rebuild)"}
+			Fix:    "wakeupdas build (git pull + rebuild)"}
 	case !hasLazy || !hasCpuMoe:
 		return Check{Name: "llama-server", OK: false, Required: true,
 			Detail: fmt.Sprintf("build %d lacks flags: lazy-mode=%v n-cpu-moe=%v", build, hasLazy, hasCpuMoe),
-			Fix:    "scripts/02-build-llama-cpp.sh"}
+			Fix:    "wakeupdas build"}
 	}
 	return Check{Name: "llama-server", OK: true, Required: true,
 		Detail: fmt.Sprintf("build %d (>= %d), Qwen4 flags present", build, minLlamaBuild)}
@@ -263,7 +263,7 @@ func checkDeps() Check {
 	if len(missing) > 0 {
 		return Check{Name: "deps", OK: false, Required: true,
 			Detail: "missing: " + strings.Join(missing, ", "),
-			Fix:    "scripts/01-install-deps.sh"}
+			Fix:    "wakeupdas deps"}
 	}
 	return Check{Name: "deps", OK: true, Required: true,
 		Detail: strings.Join(required, ", ")}
@@ -281,7 +281,7 @@ func checkBuildDeps() Check {
 	if len(missing) > 0 {
 		return Check{Name: "build-deps", OK: false, Required: false,
 			Detail: "missing (needed to rebuild llama.cpp): " + strings.Join(missing, ", "),
-			Fix:    "scripts/01-install-deps.sh"}
+			Fix:    "wakeupdas deps"}
 	}
 	return Check{Name: "build-deps", OK: true, Required: true,
 		Detail: strings.Join(required, ", ")}
@@ -292,7 +292,7 @@ func checkOpenCode() Check {
 	if !ok {
 		return Check{Name: "opencode", OK: false, Required: true,
 			Detail: "opencode not found",
-			Fix:    "scripts/01-install-deps.sh"}
+			Fix:    "wakeupdas deps"}
 	}
 	out, _ := exec.Command(p, "--version").CombinedOutput()
 	ver := firstLine(string(out))
@@ -303,13 +303,13 @@ func checkOpenCode() Check {
 	if major < 2 {
 		return Check{Name: "opencode", OK: false, Required: true,
 			Detail: fmt.Sprintf("version %q is not 2.x", ver),
-			Fix:    "scripts/01-install-deps.sh (installs the current 2.x)"}
+			Fix:    "wakeupdas deps (installs the current 2.x)"}
 	}
 	return Check{Name: "opencode", OK: true, Required: true, Detail: "version " + ver}
 }
 
-// configPairs mirrors the unconditional install list of
-// scripts/04-install-opencode-config.sh (keep in sync when 04 changes).
+// configPairs is the unconditional install list of `wakeupdas deploy` (setup.go
+// deployPairs adds the OPENCODE_EXTRAS plugins on top); also the drift-check list.
 func configPairs(root, cfgDir string) [][2]string {
 	pairs := [][2]string{
 		{filepath.Join(root, "config", "opencode.json"), filepath.Join(cfgDir, "opencode.json")},
@@ -332,6 +332,7 @@ func configPairs(root, cfgDir string) [][2]string {
 		}
 	}
 	addDir("commands")
+	addDir("agents")
 	for _, plugin := range []string{"deferred-compaction", "adaptive-reasoning"} {
 		src := filepath.Join(root, "config", "plugins", plugin)
 		entries, err := os.ReadDir(src)
@@ -351,7 +352,7 @@ func configPairs(root, cfgDir string) [][2]string {
 	return pairs
 }
 
-// opencodeConfigDir is the deployed OpenCode config directory (mirrors 04).
+// opencodeConfigDir is the deployed OpenCode config directory (the deploy target).
 func opencodeConfigDir() string {
 	return filepath.Join(envOr("XDG_CONFIG_HOME", filepath.Join(homeDir(), ".config")), "opencode")
 }
@@ -387,7 +388,7 @@ func checkConfig(root string) Check {
 	}
 	return Check{Name: "config", OK: false, Required: true,
 		Detail: strings.Join(parts, "; "),
-		Fix:    "scripts/04-install-opencode-config.sh (backs up changes first)"}
+		Fix:    "wakeupdas deploy (backs up changes first)"}
 }
 
 func serverPort() string {

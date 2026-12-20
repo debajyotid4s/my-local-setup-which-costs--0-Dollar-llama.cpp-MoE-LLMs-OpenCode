@@ -92,14 +92,14 @@ func TestCheckModel(t *testing.T) {
 
 func TestFindRootViaEnv(t *testing.T) {
 	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "scripts"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(root, "tools", "wakeupdas"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.MkdirAll(filepath.Join(root, "config"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	for _, f := range []string{
-		filepath.Join(root, "scripts", "01-install-deps.sh"),
+		filepath.Join(root, "tools", "wakeupdas", "go.mod"),
 		filepath.Join(root, "config", "opencode.json"),
 	} {
 		if err := os.WriteFile(f, []byte("{}"), 0o644); err != nil {
@@ -140,7 +140,7 @@ func TestCheckConfigSyncAndDrift(t *testing.T) {
 	mustWrite(filepath.Join(repoCfg, "plugins", "adaptive-reasoning", "policy.ts"), "code")
 	mustWrite(filepath.Join(repoCfg, "plugins", "adaptive-reasoning", "policy.test.ts"), "test")
 
-	// Deploy the same files (mirrors 04-install-opencode-config.sh).
+	// Deploy the same files (mirrors wakeupdas deploy).
 	mustWrite(filepath.Join(cfg, "opencode.json"), `{"model":"x"}`)
 	mustWrite(filepath.Join(cfg, "AGENTS.md"), "rules")
 	mustWrite(filepath.Join(cfg, "commands", "plan.md"), "plan")
@@ -228,29 +228,29 @@ func TestStepsFor(t *testing.T) {
 	}
 	for _, s := range stepsFor(green) {
 		if s.needed {
-			t.Errorf("all-green should need no step, got %q", s.script)
+			t.Errorf("all-green should need no step, got %q", s.cmd)
 		}
 	}
 	// A single failed check maps to exactly its fixing script.
 	cases := map[string]string{
-		"deps":         "01-install-deps.sh",
-		"opencode":     "01-install-deps.sh",
-		"build-deps":   "01-install-deps.sh",
-		"llama-server": "02-build-llama-cpp.sh",
-		"gpu":          "02-build-llama-cpp.sh",
-		"model":        "03-download-model.sh",
-		"config":       "04-install-opencode-config.sh",
+		"deps":         "deps",
+		"opencode":     "deps",
+		"build-deps":   "deps",
+		"llama-server": "build",
+		"gpu":          "build",
+		"model":        "download",
+		"config":       "deploy",
 	}
 	for failed, want := range cases {
 		checks := []Check{{Name: "deps", OK: true}, {Name: failed, OK: false}}
 		var got []string
 		for _, s := range stepsFor(checks) {
 			if s.needed {
-				got = append(got, s.script)
+				got = append(got, s.cmd)
 			}
 		}
 		if len(got) != 1 || got[0] != want {
-			t.Errorf("failed %q → scripts %v, want [%s]", failed, got, want)
+			t.Errorf("failed %q → cmds %v, want [%s]", failed, got, want)
 		}
 	}
 }

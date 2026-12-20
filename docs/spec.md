@@ -36,7 +36,7 @@ Agentic_Setup/
 │   │   ├── handoff.md
 │   │   ├── plan.md            ← /plan (Phase 6)
 │   │   └── verify.md          ← /verify (Phase 6)
-│   ├── project-templates/     ← used by 05-init-project.sh
+│   ├── project-templates/     ← used by `wakeupdas init`
 │   └── plugins/
 │       ├── deferred-compaction/
 │       │   ├── index.ts  plugin.ts  state.ts  README.md
@@ -49,21 +49,13 @@ Agentic_Setup/
 │       │   ├── index.ts  decision-gate.ts  decision-gate.test.ts  README.md
 │       └── session-control/       ← Phase 5 (opt-in): /stop
 ├── tools/
-│   └── wakeupdas/                     one-command CLI (Go; wraps scripts/)
+│   └── wakeupdas/                     the only CLI (Go, stdlib; ADR-026): deps, build, download, deploy,
+│                                      init, clean, isolation, up/stop/status/cancel, bench
 └── scripts/
-    ├── 00-clean-old-setup.sh
-    ├── 01-install-deps.sh
-    ├── 02-build-llama-cpp.sh
-    ├── 03-download-model.sh
-    ├── 04-install-opencode-config.sh
-    ├── 05-init-project.sh
-    ├── 06-install-docker-isolation.sh
-    ├── docker-isolated.sh
-    ├── llm-status.sh  llm-cancel.sh  diagnose-cancel.sh  bench-parallel.sh
-    └── qwen4-35b-a3b/{llm-up.sh,llm-stop.sh}
+    └── bench-tasks/                   benchmark fixtures (prompts, seed code, Python checkers)
 ```
 
-Each project initialized by `05-init-project.sh`:
+Each project initialized by `wakeupdas init`:
 
 ```
 <project>/
@@ -82,7 +74,7 @@ Final decisions. Phase 4 evaluation (ADR-013/014/015) named three further needs;
 
 | Component | Status | Purpose |
 | --- | --- | --- |
-| Qwen4-35B-A3B UD-IQ4\_XS | Keep (512K window) | Primary inference |
+| Qwen4-35B-A3B UD-IQ4\_XS | Keep (256K window, ADR-024) | Primary inference |
 | llama.cpp (b12969+) | Keep | Model serving |
 | OpenCode v2.3+ | Keep | Agent orchestration |
 | deferred-compaction plugin | Keep | Context lifecycle management |
@@ -173,7 +165,7 @@ function applyPolicy(req: CompletionRequest, policy: Policy, first: boolean): Co
 }
 ```
 
-**API note:** the per-request field is `thinking_budget_tokens`, not `reasoning_budget_tokens`. Do not set `--reasoning-budget` in `llm-up.sh` — the CLI flag overrides the per-request value and disables the controller. Apply via the OpenCode V2 `context` hook so the policy covers the primary request and all tool continuations without re-classifying tool responses.
+**API note:** the per-request field is `thinking_budget_tokens`, not `reasoning_budget_tokens`. Do not set a per-request `--reasoning-budget` in the launcher (`wakeupdas up`; only the ADR-023 fallback) — the CLI flag overrides the per-request value and disables the controller. Apply via the OpenCode V2 `context` hook so the policy covers the primary request and all tool continuations without re-classifying tool responses.
 
 ## Agent roles
 
@@ -189,7 +181,7 @@ Use OpenCode's built-in Build, Plan, and Explore agents without modification. Ad
 
 ### Reviewer (custom)
 
-Read-only. Catches errors, missing tests, and unhandled edge cases after implementation, before the final report. File location: `.opencode/agents/reviewer.md` per project, created by `05-init-project.sh`.
+Read-only. Catches errors, missing tests, and unhandled edge cases after implementation, before the final report. File location: `.opencode/agents/reviewer.md` per project, created by `wakeupdas init`.
 
 ```markdown
 You are a code reviewer with read-only access.
@@ -205,7 +197,7 @@ Do not edit files. Do not run commands. Do not approve work that has untested fa
 
 ### Execution model
 
-Sequential delegation only. Parallel agents compete for the single model slot.
+Sequential delegation, on a separate lane. The main session keeps slot 0; one subagent at a time runs on the side lane (ADR-025), so delegating no longer evicts the main session's cache, but both share the GPU.
 
 ```
 User request
@@ -320,7 +312,7 @@ Do not give the agent access to the Docker socket. Do not mount the host filesys
 - `--no-context-shift`: required. Deferred-compaction depends on the server erroring at the context limit, not silently truncating history. Any build at or above commit 77e2db8 has this flag.
 - `--jinja`: required for the Qwen4 chat template.
 - `--reasoning on/off`: set by the launcher per `LLM_THINKING`. Do not set `--reasoning-budget` at the CLI — it overrides per-request `thinking_budget_tokens` and disables the adaptive reasoning controller.
-- `--parallel 1`: one slot by default. Sequential model; `LLM_PARALLEL=N` (with `--kv-unified`) is opt-in per ADR-013 and unmeasured on this machine. Slot 0 stays with the main agent, `deliberate` pins to slots 1..N-1, and `deliberate` refuses on a single slot.
+- `--parallel 2 --kv-unified --no-cache-idle-slots --kv-unified-per-slot $LLM_CTX`, pool `LLM_CTX + LLM_SIDE_CTX` (ADR-025): slot 0 is the main session, side lanes 1..N-1 take subagents, titles and `generate` calls (pinned by the adaptive-reasoning slot router) and `deliberate` (ADR-013). `LLM_PARALLEL=1` restores one slot; `deliberate` then refuses. `--slot-save-path` lets `wakeupdas stop`/`wakeupdas up` save and restore slot 0.
 - Sampling defaults are mode-dependent (Qwen3 model card):
   - Thinking on: `temp=0.6  top_p=0.95  top_k=20  min_p=0.0`
   - Thinking off: `temp=0.7  top_p=0.8   top_k=20  min_p=0.0`
@@ -337,8 +329,8 @@ curl -sf http://127.0.0.1:8080/slots | jq '.[0].n_ctx'
 ```
 
 `opencode.json` `limit.context` must be <= `LLM_CTX` on the server. The default operating point is
-`LLM_CTX=524288` with `limit.context/input/output = 524288/458752/65536` and deferred compaction at
-475,000. Keep the three tied together; the Q4_0 KV alone costs ~5.6 KiB/token on the 10 QSA layers,
+`LLM_CTX=262144` with `limit.context/input/output = 262144/229376/32768` and deferred compaction at
+87.5% (229,376). Keep the three tied together; the Q4_0 KV alone costs ~5.6 KiB/token on the 10 QSA layers,
 so prompt states above `LLM_CACHE_RAM` are skipped and re-prefill on a slot switch. Use
 `LLM_CTX=65536` when cache reuse matters more than window size.
 
@@ -393,7 +385,7 @@ Never silently abandon unfinished work.
 
 ## Context and compaction
 
-- Automatic compaction is off; `deferred-compaction` compacts near 475K tokens of the 512K window at a safe point (idle, no tool in flight).
+- Automatic compaction is off; `deferred-compaction` compacts at 87.5% (229,376 tokens) of the 256K window at a safe point (idle, no tool in flight).
 - Do not run /compact manually unless a session is near the limit and idle.
 - Use /handoff + /new only for a deliberate session reset, not routine compaction.
 ```
@@ -404,13 +396,13 @@ Never silently abandon unfinished work.
 
 Acceptance: server starts cleanly, tool calling works end-to-end, git-based recovery is verified.
 
-- [ ] `llm-up.sh` starts without errors; `curl http://127.0.0.1:8080/health` returns `{"status":"ok"}`
+- [ ] `wakeupdas up` starts without errors; `curl http://127.0.0.1:8080/health` returns `{"status":"ok"}`
 - [ ] VRAM usage consistent with model load (expect 10–14 GB on V100 16 GB)
 - [ ] `opencode api get /api/model/default` returns correct model and context size
 - [ ] Tool call round-trip verified: ask the agent to read a file and report its line count
 - [ ] Git workflow: agent creates a branch, edits a file, commits
 - [ ] Deferred-compaction plugin appears in server log on session start
-- [ ] `llm-stop.sh` shuts down cleanly with no orphaned processes
+- [ ] `wakeupdas stop` shuts down cleanly with no orphaned processes
 
 ### Phase 2 — Agent intelligence
 
@@ -423,7 +415,7 @@ Acceptance: reasoning mode switches correctly per policy; upgrade gates fire on 
 - [ ] Gate 1: greeting classified FAST, tool call triggered mid-turn, tier upgrades to L0
 - [ ] Gate 2: two consecutive failed tools (or 3 identical calls) upgrades the turn to L1; 3 successes drop it back
 - [ ] Reviewer reads changed files and produces findings without editing or running commands
-- [ ] `05-init-project.sh` creates `.agent/` structure, `AGENTS.md`, and `.opencode/agents/reviewer.md`
+- [ ] `wakeupdas init` creates `.agent/` structure, `AGENTS.md`, and `.opencode/agents/reviewer.md`
 - [ ] `config/AGENTS.global.md` updated with completion protocol from Section 10
 
 ### Phase 3 — Real-world capabilities
@@ -443,7 +435,7 @@ Acceptance: performance measured against concrete tasks; tuning decisions logged
 - [ ] Single-file edit: implemented, tested, committed in < 2 min
 - [ ] Multi-file refactor: completed without manual intervention
 - [ ] Debugging task (>= 4 tool rounds): Gate 2 fires, task resolves correctly
-- [ ] Long session (> 100K tokens): compaction fires near 475K, session continues without `/new`
+- [ ] Long session (> 100K tokens): compaction fires at ~229K, session continues without `/new`
 - [ ] Repeated identical failing tool call stops at 2 attempts
 - [ ] VRAM and RAM steady-state usage recorded; `LLM_NCMOE` and cache settings adjusted if needed
 - [ ] All findings logged in `docs/decisions.md`

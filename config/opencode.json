@@ -345,6 +345,41 @@
       "action": "shell",
       "resource": "sudo -n /usr/local/bin/opencode-isolated *",
       "effect": "allow"
+    },
+    {
+      "action": "shell",
+      "resource": "git reset --hard*",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "git clean -f*",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "git restore *",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "chmod -R *",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "chown *",
+      "effect": "ask"
+    },
+    {
+      "action": "shell",
+      "resource": "shutdown*",
+      "effect": "deny"
+    },
+    {
+      "action": "shell",
+      "resource": "reboot*",
+      "effect": "deny"
     }
   ],
   "mcp": {
@@ -360,6 +395,53 @@
           "-y",
           "@playwright/mcp@0.0.86"
         ]
+      },
+      "arxiv": {
+        "type": "local",
+        "command": [
+          "uvx",
+          "arxiv-mcp-server"
+        ],
+        "timeout": {
+          "startup": 120000
+        }
+      },
+      "serena": {
+        "type": "local",
+        "command": [
+          "uvx",
+          "--from",
+          "git+https://github.com/oraios/serena",
+          "serena",
+          "start-mcp-server",
+          "--context",
+          "opencode",
+          "--project-from-cwd",
+          "--open-web-dashboard",
+          "False"
+        ],
+        "timeout": {
+          "startup": 300000,
+          "execution": 300000
+        }
+      },
+      "github": {
+        "type": "remote",
+        "url": "https://api.githubcopilot.com/mcp/",
+        "headers": {
+          "Authorization": "Bearer {env:GITHUB_MCP_TOKEN}",
+          "X-MCP-Readonly": "true"
+        },
+        "oauth": false,
+        "disabled": true
+      },
+      "huggingface": {
+        "type": "remote",
+        "url": "https://huggingface.co/mcp",
+        "headers": {
+          "Authorization": "Bearer {env:HF_TOKEN}"
+        },
+        "oauth": false
       }
     }
   },
@@ -374,7 +456,7 @@
       },
       "models": {
         "qwen4-35b-a3b-ud-iq4-xs": {
-          "name": "Qwen4-35B-A3B (UD-IQ4_XS, 512K)",
+          "name": "Qwen4-35B-A3B (UD-IQ4_XS, 256K)",
           "capabilities": {
             "tools": true,
             "reasoning": {
@@ -390,9 +472,9 @@
             ]
           },
           "limit": {
-            "context": 524288,
-            "input": 458752,
-            "output": 65536
+            "context": 262144,
+            "input": 229376,
+            "output": 32768
           }
         }
       }

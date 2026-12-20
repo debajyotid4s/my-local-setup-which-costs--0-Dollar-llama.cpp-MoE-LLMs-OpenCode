@@ -27,17 +27,31 @@
 //   ADAPTIVE_REASONING_TOOL_REPEAT    identical consecutive calls that escalate to L1
 //                                     and are reported (default: 3)
 //   ADAPTIVE_REASONING_DISABLE=1      load the plugin but register nothing
+//   ADAPTIVE_REASONING_PRESERVE_THINKING=1  keep reasoning from past turns in the prompt
+//                                     (default: off, ADR-026: chat_template_kwargs.
+//                                     preserve_thinking=false, so only the current
+//                                     turn's reasoning is replayed; a stale hypothesis
+//                                     from an earlier turn cannot pose as a fact)
+//   ADAPTIVE_REASONING_WARM=0         turn off the idle warm-up. After a root turn ends,
+//                                     a 1-token generate re-primes slot 0 with the prefix
+//                                     the next prompt will have (past reasoning dropped),
+//                                     so that prefill happens while the user reads.
+//   ADAPTIVE_REASONING_WARM_DELAY_MS  wait after a turn before warming (default: 2000)
 //   ADAPTIVE_REASONING_MAX_REQUEST_BYTES  reject primary or compaction requests above
 //                                     this size (default: 3145728, 3 MiB)
 //   ADAPTIVE_REASONING_LOG            decision log path (default:
 //                                     ~/.local/share/opencode/adaptive-reasoning.log)
 //   ADAPTIVE_REASONING_ABORT_GRACE_MS  how long to wait for llama.cpp to release the slot
 //                                     after an abort before warning (default: 15000; 0 = off)
+//   ADAPTIVE_REASONING_BTW_BUDGET      thinking budget for /btw side questions (default 1024)
+//   ADAPTIVE_REASONING_SLOT_ROUTING=0  do not pin requests to llama.cpp slots (default: on;
+//                                     a no-op when the server has one slot, see slot-router.ts)
 //   ADAPTIVE_REASONING_ABORT_RESTART_CMD  optional shell command run when the slot is still
 //                                     busy after the grace period AND the server has a
-//                                     single slot (for example: llm-stop.sh && llm-up.sh).
+//                                     single slot (for example: wakeupdas stop && wakeupdas up).
 //                                     Unset by default: the controller only logs.
 import { appendFileSync, mkdirSync } from "node:fs"
+import { fetchSlotBusy, fetchTotalSlots, SlotRouter, type SlotDecision } from "./slot-router.ts"
 import { dirname } from "node:path"
 import { exec } from "node:child_process"
 import {
@@ -115,6 +129,10 @@ export interface RuntimeContext {
       options?: { providerID?: string },
     ): Promise<Registration>
     synthetic(input: { sessionID: string; text: string }): Promise<unknown>
+    /** One-off request over the session's history; not stored. Optional for tests. */
+    generate?(input: { sessionID: string; prompt: string }): Promise<unknown>
+    /** Session lookup; parentID marks a subagent session. Optional so tests can omit it. */
+    get?(input: { sessionID: string }): Promise<{ parentID?: string | null } | undefined>
   }
   event: {
     subscribe(options: { signal: AbortSignal; types?: string[] }): AsyncIterable<EventLike>
@@ -140,6 +158,8 @@ interface RequestState {
   reasoning: boolean
   /** Base URL of the llama.cpp server (origin), used for /slots checks. */
   origin: string
+  /** llama.cpp slot the request was pinned to (ADR-025); undefined = server's choice. */
+  slot?: number
   startedAt: number
   finished: boolean
 }
@@ -203,6 +223,28 @@ export const definition = {
     const graceRaw = Number(process.env.ADAPTIVE_REASONING_ABORT_GRACE_MS)
     const abortGraceMs = Number.isFinite(graceRaw) && graceRaw >= 0 ? Math.floor(graceRaw) : 15_000
     const restartCmd = process.env.ADAPTIVE_REASONING_ABORT_RESTART_CMD || ""
+    const btwBudget = positiveInt(process.env.ADAPTIVE_REASONING_BTW_BUDGET, 1024)
+    const preserveThinking = process.env.ADAPTIVE_REASONING_PRESERVE_THINKING === "1"
+    // Thinking-poisoning guard (ADR-026). Applied to every request kind so primary,
+    // compaction and /btw render the same prefix and share slot 0's KV cache.
+    const scrubPastThinking = (body: Record<string, unknown>): boolean => {
+      if (preserveThinking) return false
+      const template = isRecord(body.chat_template_kwargs) ? body.chat_template_kwargs : {}
+      if (typeof template.preserve_thinking === "boolean") return false
+      body.chat_template_kwargs = { ...template, preserve_thinking: false }
+      return true
+    }
+    const warmDelayRaw = Number(process.env.ADAPTIVE_REASONING_WARM_DELAY_MS)
+    const warmDelayMs = Number.isFinite(warmDelayRaw) && warmDelayRaw >= 0 ? Math.floor(warmDelayRaw) : 2000
+    const warming = !preserveThinking && process.env.ADAPTIVE_REASONING_WARM !== "0"
+    /** Root sessions with a managed primary request in the turn that just ran. */
+    const warmCandidates = new Set<string>()
+    const warmTimers = new Map<string, ReturnType<typeof setTimeout>>()
+    const cancelWarm = (sessionID: string) => {
+      const timer = warmTimers.get(sessionID)
+      if (timer) clearTimeout(timer)
+      warmTimers.delete(sessionID)
+    }
     const manages = (id: string) => providerID === "*" || id === providerID
     const scope = providerID === "*" ? undefined : { providerID }
 
@@ -221,6 +263,57 @@ export const definition = {
     const failureGuards = new Map<string, ToolLoopGuard>()
     const failedTurns = new Set<string>()
     const controller = new AbortController()
+
+    const scheduleWarm = (sessionID: string) => {
+      if (!warming || !warmCandidates.delete(sessionID) || !ctx.session.generate) return
+      cancelWarm(sessionID)
+      const timer = setTimeout(() => {
+        warmTimers.delete(sessionID)
+        if (controller.signal.aborted) return
+        const started = Date.now()
+        void ctx.session.generate!({ sessionID, prompt: WARM_PROMPT }).then(
+          () => log(`warm-up ${sessionID} done in ${Date.now() - started} ms`),
+          (error) => log(`warm-up ${sessionID} skipped: ${String(error).slice(0, 160)}`),
+        )
+      }, warmDelayMs)
+      ;(timer as { unref?: () => void }).unref?.()
+      warmTimers.set(sessionID, timer)
+    }
+    const slotRouting = process.env.ADAPTIVE_REASONING_SLOT_ROUTING !== "0"
+    let routeAuth: Record<string, string> = {}
+    const router = new SlotRouter({
+      totalSlots: (origin) => fetchTotalSlots(origin, routeAuth),
+      slotBusy: (origin, slot) => fetchSlotBusy(origin, slot, routeAuth),
+      parentOf: async (sessionID) => (ctx.session.get ? (await ctx.session.get({ sessionID }))?.parentID : undefined),
+    })
+    const loggedRoutes = new Map<string, string>()
+    const routeFor = async (event: HttpRequestEvent): Promise<SlotDecision | undefined> => {
+      if (!slotRouting) return undefined
+      routeAuth = authHeaders(event.request.headers)
+      const decision = await router
+        .route({ origin: new URL(event.request.url).origin, sessionID: event.sessionID, kind: event.kind })
+        .catch(() => undefined)
+      const key = `${event.sessionID}:${event.kind}`
+      const label = decision ? `slot ${decision.slot} (${decision.reason})` : "unpinned"
+      if (loggedRoutes.get(key) !== label) {
+        loggedRoutes.set(key, label)
+        log(`route ${event.kind} ${event.sessionID}: ${label}`)
+      }
+      return decision
+    }
+    // Rebuild the request with id_slot added and nothing else changed.
+    const pinOnly = (event: HttpRequestEvent, body: Record<string, unknown>, route: SlotDecision): void => {
+      if (body.id_slot === undefined && route.slot >= 0) body.id_slot = route.slot
+      const headers = new Headers(event.request.headers)
+      headers.delete("content-length")
+      headers.delete("transfer-encoding")
+      event.request = new Request(event.request.url, {
+        method: event.request.method,
+        headers,
+        body: JSON.stringify(body),
+        signal: event.request.signal,
+      })
+    }
 
     const turnStateFor = (sessionID: string): TurnState => {
       let state = turnStates.get(sessionID)
@@ -296,7 +389,49 @@ export const definition = {
         // carries the whole history and can be just as oversized as a primary
         // one. The reasoning policy below applies to primary only.
         const isPrimary = event.kind === "primary"
-        if (!isPrimary && event.kind !== "compaction") return
+        const route = await routeFor(event)
+        if (!isPrimary && event.kind !== "compaction") {
+          // Title / generate: only the slot pin. They never get a reasoning policy,
+          // except the side question (/btw), which gets a short thinking budget so
+          // it answers in seconds. The budget fields are not part of the prompt, so
+          // the slot-0 prefix cache still matches.
+          try {
+            const body = JSON.parse(await event.request.clone().text()) as Record<string, unknown>
+            if (event.kind === "generate" && isWarmup(body)) {
+              // Prefill only: the prefix is what matters, the one output token is discarded.
+              if (route && route.slot !== 0) throw new Error("warm-up skipped: main lane busy")
+              scrubPastThinking(body)
+              // Same template kwargs and tools as a primary request: anything that
+              // changes the rendered prefix would warm the wrong cache.
+              const template = isRecord(body.chat_template_kwargs) ? body.chat_template_kwargs : {}
+              body.chat_template_kwargs = { ...template, enable_thinking: true }
+              delete body.reasoning_effort
+              body.reasoning_control = true
+              body.thinking_budget_tokens = 0
+              body.max_tokens = 1
+              body.max_completion_tokens = 1
+              pinOnly(event, body, route ?? { slot: -1, lane: "side", reason: "unpinned" })
+              log(`warm-up ${event.sessionID}: slot ${route?.slot ?? "any"}`)
+              return
+            }
+            const btw = event.kind === "generate" && isSideQuestion(body) && !explicitReasoning(body)
+            if (btw) {
+              const template = isRecord(body.chat_template_kwargs) ? body.chat_template_kwargs : {}
+              body.chat_template_kwargs = { ...template, enable_thinking: true }
+              body.reasoning_control = true
+              body.thinking_budget_tokens = btwBudget
+              log(`side question ${event.sessionID}: budget=${btwBudget}`)
+            }
+            // Titles see a short excerpt, not the session prefix: leave them as built.
+            const scrubbed = event.kind === "generate" && scrubPastThinking(body)
+            if (!route && !btw && !scrubbed) return
+            pinOnly(event, body, route ?? { slot: -1, lane: "side", reason: "unpinned" })
+          } catch (error) {
+            if (String(error).includes("warm-up skipped")) throw error
+            log(`could not pin ${event.kind} request for ${event.sessionID}`)
+          }
+          return
+        }
 
         let raw: string
         try {
@@ -325,9 +460,18 @@ export const definition = {
           )
         }
 
-        // Compaction: guard only. Do not apply the reasoning policy to a
-        // summarisation request.
-        if (!isPrimary) return
+        // Compaction: guard and slot pin only. Do not apply the reasoning policy
+        // to a summarisation request.
+        if (!isPrimary) {
+          try {
+            const body = JSON.parse(raw) as Record<string, unknown>
+            const scrubbed = scrubPastThinking(body)
+            if (route || scrubbed) pinOnly(event, body, route ?? { slot: -1, lane: "side", reason: "unpinned" })
+          } catch {
+            log(`could not pin compaction request for ${event.sessionID}`)
+          }
+          return
+        }
 
         let body: Record<string, unknown>
         try {
@@ -360,15 +504,17 @@ export const definition = {
 
           const budget = budgetFor(policy, firstRequest)
           if (policy.reasoningEffortNone) {
-            // OpenAI-compatible reasoning_effort: none disables thinking in
-            // llama.cpp and overrides the template's default enable_thinking.
-            body.reasoning_effort = "none"
-            // On this build the template still thinks unless enable_thinking is
-            // explicitly false, even with reasoning_effort: none.
+            // FAST = thinking ON with a zero budget, never enable_thinking=false.
+            // The Qwen4 template renders "Reasoning effort is set to off" into the
+            // FIRST system block when thinking is disabled, so toggling it between
+            // turns changes token ~10 and throws away slot 0's whole prefix cache
+            // (twice: into FAST and back). A zero budget ends thinking at once for
+            // ~20 tokens and keeps the prefix byte-identical (ADR-026).
             const template = isRecord(body.chat_template_kwargs) ? body.chat_template_kwargs : {}
-            body.chat_template_kwargs = { ...template, enable_thinking: false }
-            delete body.reasoning_control
-            delete body.thinking_budget_tokens
+            body.chat_template_kwargs = { ...template, enable_thinking: true }
+            delete body.reasoning_effort
+            body.reasoning_control = true
+            body.thinking_budget_tokens = 0
           } else {
             const template = isRecord(body.chat_template_kwargs) ? body.chat_template_kwargs : {}
             body.chat_template_kwargs = { ...template, enable_thinking: true }
@@ -384,14 +530,18 @@ export const definition = {
           )
         }
 
+        if (route && body.id_slot === undefined) body.id_slot = route.slot
+        scrubPastThinking(body)
+        if (warming && (!route || route.slot === 0)) warmCandidates.add(event.sessionID)
+
         const headers = new Headers(event.request.headers)
         headers.delete("content-length")
         headers.delete("transfer-encoding")
         const url = event.request.url
         const originalSignal = event.request.signal
-        // An explicit variant is passed through verbatim; only the response tap
-        // and abort watchdog are attached.
-        if (!explicit) {
+        // An explicit variant keeps its thinking settings verbatim; only the slot
+        // pin, the response tap and the abort watchdog are added.
+        if (!explicit || route) {
           event.request = new Request(url, {
             method: event.request.method,
             headers,
@@ -410,6 +560,7 @@ export const definition = {
           ended: false,
           reasoning: false,
           origin: new URL(url).origin,
+          slot: typeof body.id_slot === "number" ? body.id_slot : undefined,
           startedAt: Date.now(),
           finished: false,
         }
@@ -470,6 +621,8 @@ export const definition = {
 
           switch (event.type) {
             case "session.deleted":
+              cancelWarm(sessionID)
+              warmCandidates.delete(sessionID)
               policies.delete(sessionID)
               baseTiers.delete(sessionID)
               turnStates.delete(sessionID)
@@ -484,8 +637,10 @@ export const definition = {
               break
             case "session.execution.succeeded":
               failedTurns.delete(sessionID)
+              scheduleWarm(sessionID)
               break
             case "session.execution.started":
+              cancelWarm(sessionID)
               guardFor(toolGuards, sessionID, toolRepeat).reset()
               guardFor(failureGuards, sessionID, 2).reset()
               turnStates.set(sessionID, { failures: 0, successes: 0, failureEscalated: false })
@@ -548,7 +703,11 @@ export const definition = {
 
     log(`active (provider=${providerID}, default=${defaultMode}) at ${ctx.location?.directory ?? "?"}`)
 
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      for (const timer of warmTimers.values()) clearTimeout(timer)
+      warmTimers.clear()
+    }
   },
 }
 
@@ -560,6 +719,40 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * A request that already names its thinking settings is a user/agent variant:
  * leave it untouched. Returns the field name for the log, or null.
  */
+/** OpenCode's /btw prompt (session.aside) starts with this fixed sentence. */
+const SIDE_QUESTION = "The user is asking a quick side question"
+
+function isSideQuestion(body: Record<string, unknown>): boolean {
+  const messages = Array.isArray(body.messages) ? body.messages : []
+  const last = messages[messages.length - 1]
+  if (!isRecord(last) || last.role !== "user") return false
+  const content = last.content
+  const text =
+    typeof content === "string"
+      ? content
+      : Array.isArray(content)
+        ? content.map((p) => (isRecord(p) && typeof p.text === "string" ? p.text : "")).join("")
+        : ""
+  return text.trimStart().startsWith(SIDE_QUESTION)
+}
+
+/** Marker prompt for the idle warm-up; the http.request hook recognises it. */
+export const WARM_PROMPT = "[cache warm-up: reply with one token]"
+
+function isWarmup(body: Record<string, unknown>): boolean {
+  const messages = Array.isArray(body.messages) ? body.messages : []
+  const last = messages.at(-1) as { role?: unknown; content?: unknown } | undefined
+  if (!last || last.role !== "user") return false
+  const content = last.content
+  const text =
+    typeof content === "string"
+      ? content
+      : Array.isArray(content)
+        ? content.map((p) => (isRecord(p) && typeof p.text === "string" ? p.text : "")).join("")
+        : ""
+  return text.trim() === WARM_PROMPT
+}
+
 function explicitReasoning(body: Record<string, unknown>): string | null {
   if (typeof body.thinking_budget_tokens === "number") return "thinking_budget_tokens"
   if (typeof body.reasoning_budget_tokens === "number") return "reasoning_budget_tokens"
@@ -667,6 +860,8 @@ async function watchSlotRelease(state: RequestState, graceMs: number, restartCmd
         lastCount = slots.length
         busy = 0
         for (const slot of slots) {
+          // A pinned request only waits for its own slot: another lane may be busy.
+          if (state.slot !== undefined && isRecord(slot) && slot.id !== state.slot) continue
           if (isRecord(slot) && slot.is_processing === true) busy += 1
         }
       }

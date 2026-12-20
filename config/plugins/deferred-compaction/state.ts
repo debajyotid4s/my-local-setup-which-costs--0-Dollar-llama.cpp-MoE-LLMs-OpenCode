@@ -67,20 +67,21 @@ export interface EventLike {
 }
 
 export const DEFAULTS: Omit<SchedulerOptions, "providerID"> = {
-  // 475,000 of 524,288 leaves ~49,288 tokens (about three max read pages) for a
-  // long tool loop before the turn ends and the safe point arrives. It is late
-  // enough to avoid compacting every warm session, early enough to fit the
-  // summary request (ADR-023).
-  thresholdRatio: 475_000 / 524_288,
+  // 87.5% of the 262,144-token window = 229,376 tokens, which is exactly
+  // limit.input (context - 32K output). Chosen by the owner as the floor: no
+  // earlier compaction. A tool loop that crosses it mid-turn runs on until the
+  // safe point; the 32K output reserve is the only headroom left. The model's limit.context from opencode.json is authoritative; the
+  // ratio is applied to it (ADR-024, replaces ADR-023's 475K-of-512K).
+  thresholdRatio: 0.875,
   prewarmRatio: 0.65,
   prewarmIdleMs: 10 * 60 * 1000,
   retryMs: 60 * 1000,
   maxBackoffSteps: 3,
   requestTimeoutMs: 5 * 60 * 1000,
-  // A cold 475K prefill is ~25 min plus a long summary decode. 30 min fired
-  // mid-run and queued a duplicate compaction; 120 min covers the whole request.
-  compactionTimeoutMs: 120 * 60 * 1000,
-  contextLimit: 524288,
+  // A cold ~230K prefill is ~8 min at the measured 400 tok/s plus the summary
+  // decode; 60 min covers the whole request with margin.
+  compactionTimeoutMs: 60 * 60 * 1000,
+  contextLimit: 262144,
 }
 
 // llama.cpp reports uncached prompt tokens in `input` and the reused prefix in

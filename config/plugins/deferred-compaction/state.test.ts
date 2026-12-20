@@ -231,10 +231,12 @@ test("keeps retrying after repeated failures without giving up", () => {
   assert.equal(s.tick(now), id)
 })
 
-test("defaults target 475,000 of 524,288 and a 120-minute watchdog", () => {
+test("defaults target 87.5% of 262,144 and a 60-minute watchdog", () => {
   const s = new CompactionScheduler({ providerID: "v100" })
-  assert.ok(Math.abs(s.options.thresholdRatio - 475_000 / 524_288) < 1e-9)
-  assert.equal(s.options.compactionTimeoutMs, 120 * 60 * 1000)
+  assert.equal(s.options.thresholdRatio, 0.875)
+  assert.equal(s.options.contextLimit, 262144)
+  assert.equal(s.options.contextLimit * s.options.thresholdRatio, 229_376)
+  assert.equal(s.options.compactionTimeoutMs, 60 * 60 * 1000)
 })
 
 test("ignores sessions from other providers and subagents", () => {

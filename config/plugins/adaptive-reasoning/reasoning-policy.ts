@@ -6,10 +6,13 @@
 // by the two upgrade gates in adaptive-reasoning.ts.
 //
 // FAST   definitional trivia with no plausible tool use
-// L0     default for everything with real work content (start 4K, step 1K)
-// L1     named depth cue or structure, or the runtime failure gate (10K / 4K)
+// L0     default for everything with real work content (start 4K, step 2K)
+// L1     named depth cue, structure, substantial task category, or the runtime
+//        failure gate (12K / 4K)
 // L2     explicit "ultrathink" / "think harder" / max cue (32K / 10K)
 // Ambiguity falls back to L0. Round count is not a difficulty signal (ADR-023).
+// A leading `effort:<fast|l0|l1|l2>` tag (the /quick, /think, /deep commands) is a
+// deterministic override and beats every other signal (ADR-024).
 //
 // No OpenCode imports: tests load this file directly with tsx.
 
@@ -34,7 +37,8 @@ export interface ReasoningPolicy {
   reasoningControl: boolean
   guard: GuardLimits
   reason: string
-  /** FAST: send reasoning_effort: none instead of the template switch. */
+  /** FAST: thinking stays enabled in the template (the flag is part of the cached prefix)
+   *  and the budget is 0, so thinking ends at once (ADR-026). */
   reasoningEffortNone?: boolean
   /** First request of a turn (no tool result yet). */
   startBudgetTokens?: number
@@ -57,8 +61,8 @@ const L0_GUARD: GuardLimits = {
 }
 
 const L1_GUARD: GuardLimits = {
-  // Above the 10,240-token start budget (~41k characters at 4 chars/token).
-  maxReasoningChars: 48_000,
+  // Above the 12,288-token start budget (~49k characters at 4 chars/token).
+  maxReasoningChars: 56_000,
   repeatMinLength: 128,
   repeatCount: 3,
   repeatWindow: 2000,
@@ -92,15 +96,15 @@ export const POLICIES: Record<ReasoningMode, ReasoningPolicy> = {
     guard: L0_GUARD,
     reason: "default tier for work content",
     startBudgetTokens: 4096,
-    stepBudgetTokens: 1024,
+    stepBudgetTokens: 2048,
   },
   L1: {
     mode: "L1",
     thinking: true,
     reasoningControl: true,
     guard: L1_GUARD,
-    reason: "named depth cue, structure, or failure gate",
-    startBudgetTokens: 10_240,
+    reason: "named depth cue, structure, substantial category, or failure gate",
+    startBudgetTokens: 12_288,
     stepBudgetTokens: 4096,
   },
   L2: {
@@ -138,6 +142,24 @@ const L1_CUE =
 const L1_STRUCTURE =
   /\b(?:architecture|multi-system|cross-system|security review|security audit|correctness review|design review|postmortem|root cause)\b/i
 
+// Task categories that are substantial by kind, not by wording: investigation,
+// research, cross-file change, concurrency and performance faults. Kept narrow:
+// ADR-022 measured the latency cost of over-firing an upgrade.
+const L1_CATEGORY =
+  /\b(?:investigate|research|compare (?:the )?(?:approaches|options|libraries)|trade-?offs?|across (?:the )?(?:codebase|repo|repository|files|modules)|multi-?file|migrat(?:e|ion) (?:from|to)|race condition|deadlock|memory leak|flaky test|performance regression)\b/i
+
+// Deterministic override written by /quick, /think, /deep (config/commands/).
+const EFFORT_TAG = /^\s*effort\s*[:=]\s*(fast|l0|l1|l2|low|medium|high|max)\b/i
+const EFFORT_ALIAS: Record<string, ReasoningMode> = {
+  fast: "FAST", l0: "L0", low: "L0", l1: "L1", medium: "L1", l2: "L2", high: "L2", max: "L2",
+}
+
+/** The explicit effort tag at the start of a prompt, if any. */
+export function effortOverride(text: string): ReasoningMode | undefined {
+  const match = EFFORT_TAG.exec(text ?? "")
+  return match ? EFFORT_ALIAS[match[1].toLowerCase()] : undefined
+}
+
 export function policyForMode(mode: ReasoningMode | string): ReasoningPolicy {
   const key = String(mode ?? "").toUpperCase()
   // Legacy names stay accepted for ADAPTIVE_REASONING_DEFAULT_MODE.
@@ -161,11 +183,14 @@ export function classifyTask(text: string, options: ClassifyOptions = {}): Reaso
   const trimmed = (text ?? "").trim()
   if (!trimmed) return POLICIES.L0
 
+  const override = effortOverride(trimmed)
+  if (override) return POLICIES[override]
+
   const compact = trimmed.toLowerCase().replace(/\s+/g, " ")
 
   if (options.previousTurnFailed === true) return POLICIES.L1
   if (L2_CUE.test(compact)) return POLICIES.L2
-  if (L1_CUE.test(compact) || L1_STRUCTURE.test(compact)) return POLICIES.L1
+  if (L1_CUE.test(compact) || L1_STRUCTURE.test(compact) || L1_CATEGORY.test(compact)) return POLICIES.L1
 
   // Agent meta-questions may contain words like "files" or "edit" but ask for
   // no work; they are retrospective and need no tool.

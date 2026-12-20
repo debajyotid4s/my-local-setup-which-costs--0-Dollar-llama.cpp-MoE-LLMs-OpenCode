@@ -10,23 +10,32 @@
 # Run (requires NVIDIA Container Toolkit). Qwen4-35B-A3B UD-IQ4_XS is the default CMD:
 #   docker run -d --name llm-server --gpus all -p 127.0.0.1:8080:8080 \
 #     -v ~/models/qwen4:/models/qwen4:ro \
+#     -v ~/.cache/llama-slots:/llama-slots \
 #     local-llm-opencode:latest
 #
-# Thinking is on by default (same as scripts/qwen4-35b-a3b/llm-up.sh). For
+# The server listens on 0.0.0.0 inside the container; the -p 127.0.0.1:... mapping is what keeps it
+# local-only on the host. Do not publish it on 0.0.0.0: llama-server has no auth by default.
+#
+# Lanes (ADR-025): two slots on one --kv-unified pool of 256K + 128K, each slot capped at 256K.
+# Slot 0 = main OpenCode session; the adaptive-reasoning plugin pins subagents/titles to slot 1.
+# Slot saves go to /llama-slots (POST /slots/0?action=save|restore {"filename":"main.slot"}).
+#
+# Thinking is on by default (same as `wakeupdas up`). For
 # non-thinking, append: --reasoning off --chat-template-kwargs '{"enable_thinking":false}'
 # and the non-thinking sampling values (--temp 0.7 --top-p 0.8 --presence-penalty 1.5).
 #
 # The model is mounted from the host so the image stays small.
-# Download it first: scripts/03-download-model.sh
+# Download it first: wakeupdas download
 #
 # K/V quant pairs must exist in the build: the build stage pins
 # -DGGML_CUDA_FA_QUANTS="q4_0-q4_0;q8_0-q8_0" (the launcher's default K/V is q4_0).
 
 ARG BASE=nvidia/cuda:12.9.0-devel-ubuntu24.04
 ARG RUNTIME=nvidia/cuda:12.9.0-runtime-ubuntu24.04
-# llama.cpp release tag. Qwen4 support starts at b12969 (PR #33626);
-# b12973 is a known-good tag with Qwen4 + SM70 FA for Q4_0/Q8_0 KV.
-ARG LLAMA_REF=b12973
+# llama.cpp release tag. Pinned to the build the host launcher is benchmarked on (b13005, 0a069810e):
+# it has Qwen4 + SM70 FA for Q4_0/Q8_0 KV and the lane flags (--kv-unified-per-slot,
+# --no-cache-idle-slots) the CMD below uses. Older tags lack some of them and fail at startup.
+ARG LLAMA_REF=b13005
 ARG CMAKE_CUDA_ARCHITECTURES=70
 
 # ── Build stage ──────────────────────────────────────────────────────────────
@@ -67,18 +76,27 @@ COPY --from=build /usr/local/bin/llama-server /usr/local/bin/llama-server
 # Qwen4-35B-A3B: ~/models/qwen4/ (both GGUF shards)
 RUN mkdir -p /models/qwen4
 
-# Prompt cache directory (mounted from host for warm-start persistence)
-RUN mkdir -p /llama-cache
-VOLUME ["/llama-cache"]
+# Slot save directory (mount the host's ~/.cache/llama-slots to share saves with the host launcher)
+RUN mkdir -p /llama-slots
+VOLUME ["/llama-slots"]
 
 EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=600s --retries=3 \
+  CMD curl -sf http://127.0.0.1:8080/health || exit 1
 
 ENTRYPOINT ["/usr/local/bin/llama-server"]
 
-# Default: Qwen4-35B-A3B (UD-IQ4_XS) at 512K, matched to
-# scripts/qwen4-35b-a3b/llm-up.sh. Append flags after the image name to
-# override anything. Host thread defaults are used instead of LLM_THREADS.
-# Warm-start flags: --timeout 0 disables idle KV cache eviction.
-# For prompt-cache persistence, mount /llama-cache and add:
-#   --prompt-cache /llama-cache/qwen4-35b-a3b-kvcache.bin --prompt-cache-all
-CMD ["-m", "/models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "--alias", "qwen4-35b-a3b-ud-iq4-xs", "-ngl", "auto", "--n-cpu-moe", "24", "-fit", "off", "-c", "524288", "-np", "1", "-fa", "on", "-ctk", "q4_0", "-ctv", "q4_0", "-b", "2048", "-ub", "512", "--moe-cache-mib", "512", "--cache-ram", "1536", "--jinja", "--reasoning", "on", "--reasoning-budget", "2048", "--reasoning-budget-message", "Reasoning budget reached. Stop analysing and act: answer, or make the next tool call.", "--no-context-shift", "--timeout", "0", "--lazy-mode", "on", "-ot", "per_layer_token_embd=CPU", "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--host", "127.0.0.1", "--port", "8080"]
+# Default: mirrors `wakeupdas up` defaults (ADR-024/025): 256K main lane + 128K side
+# lane, NCMOE 22, ubatch 1024 (2048 OOMs on 16 GB). Append flags after the image name to override.
+# Host thread defaults are used instead of LLM_THREADS. --reasoning-budget is only the fallback for
+# requests the adaptive-reasoning plugin never rewrites (ADR-023).
+CMD ["-m", "/models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf", "--alias", "qwen4-35b-a3b-ud-iq4-xs", \
+     "-ngl", "auto", "--n-cpu-moe", "22", "-fit", "off", \
+     "-c", "393216", "-np", "2", "--kv-unified", "--no-cache-idle-slots", "--kv-unified-per-slot", "262144", \
+     "-fa", "on", "-ctk", "q4_0", "-ctv", "q4_0", "-b", "2048", "-ub", "1024", \
+     "--moe-cache-mib", "512", "--cache-ram", "1536", "--slot-save-path", "/llama-slots", \
+     "--jinja", "--reasoning", "on", "--reasoning-budget", "2048", \
+     "--reasoning-budget-message", "Reasoning budget reached. Stop analysing and act: answer, or make the next tool call.", \
+     "--no-context-shift", "--timeout", "0", "--lazy-mode", "on", "-ot", "per_layer_token_embd=CPU", \
+     "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0.0", "--presence-penalty", "0", \
+     "--host", "0.0.0.0", "--port", "8080"]

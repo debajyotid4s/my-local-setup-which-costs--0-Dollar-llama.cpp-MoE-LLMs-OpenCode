@@ -25,6 +25,8 @@ and do not ask what a tool can tell you.
   this session. Otherwise verify it or say you have not.
 - Read a file before editing it.
 - Library API from memory is a guess: use Context7 or the installed source.
+- Code navigation in a large repo: prefer Serena's symbol tools (find symbol, references) over reading whole files.
+- Papers: arXiv tools; models and datasets: Hugging Face tools. Cite what the tool returned, not memory.
 
 ## Working loop
 
@@ -66,19 +68,20 @@ Never claim a test passed without its output. Never silently abandon unfinished 
   cold re-read costs minutes.
 - Keep retrieval at the tail: tool results from read/grep/glob are free, injected context at the front
   forces a full re-prefill.
-- One request on the slot at a time. Do not start a script, a subagent, compaction or a second client
-  while a turn is running; every foreign request is a slot switch.
+- Two lanes: slot 0 holds the main session, slot 1 serves subagents and titles (the adaptive-reasoning
+  plugin pins them). Keep one active main session at a time: a second TUI or script on slot 0 evicts
+  the main session's cache and forces a full re-prefill.
 
 ## Scripts and subagents that call the local LLM
 
 - Any script that calls `127.0.0.1:8080` must pass `max_tokens`, a client timeout of at most 100 s, and
   disable thinking unless it genuinely needs reasoning:
   `extra_body={"chat_template_kwargs": {"enable_thinking": false}}`.
-- Run it as `timeout 110 python script.py`. Test one item before any loop; unbatched calls share the
-  single slot and serialise every step.
-- Subagents run in the background: end the turn after starting one, and do not start a second until it
-  returns. Use subagents (`/verify` reviewer, `explore`) only while the session is below ~60K tokens,
-  unless a measured cache check shows saved states are reused; above that a cold read costs minutes.
+- Run it as `timeout 110 python script.py`, and pin it off the main lane with `"id_slot": 1` in the request
+  body. Test one item before any loop; calls on one slot serialise.
+- Subagents (`explore`, `researcher`, the `/verify` reviewer) run on the side lane and no longer evict the
+  main session, at any session size. Start one at a time and wait for it to return: the side lane is one
+  slot, and the GPU is shared, so a running subagent slows the main turn.
 
 ## Tool use discipline
 
@@ -91,6 +94,18 @@ Never claim a test passed without its output. Never silently abandon unfinished 
   with head/jq/python and read only the slice the task needs; a 388 KB notebook is ~100k tokens.
 - Independent read-only lookups (several files, several greps) go in ONE step as parallel tool calls.
 
+## Long-running commands
+
+- Anything that may outlive ~1 minute (dev servers, watchers, full builds, long test suites,
+  training or benchmark runs, downloads) goes through the shell tool with `background: true`.
+  Do not append `&`, `nohup` or `disown`.
+- After starting one, do NOT poll: no `sleep` loops, no repeated `tail`/`cat` of its output. Keep
+  working on what does not depend on it, or end your response. You are resumed with the exit code
+  and output when it finishes.
+- Read its output once only if that unblocks useful work now (e.g. a server's "listening on" line).
+- Stop what you started before you finish; never kill processes you did not start.
+- A foreground command that hits its timeout moves to the background by itself: treat it the same.
+
 ## Memory
 
 - Append milestones and key findings to .agent/SCRATCH.md during the session.
@@ -100,8 +115,14 @@ Never claim a test passed without its output. Never silently abandon unfinished 
 
 ## Context and compaction
 
-- Automatic compaction is off; `deferred-compaction` compacts at a safe point near 475K tokens of the
-  512K window (idle, no tool in flight, execution finished).
+- Automatic compaction is off; `deferred-compaction` compacts at a safe point at 87.5% (229,376 tokens) of the
+  256K window (idle, no tool in flight, execution finished).
+- After a compaction the checkpoint carries a `<task-ledger>`: the user's goal and requests verbatim and
+  the files changed, recorded by the harness. Where the summary and the ledger disagree, trust the ledger.
+- A `<system-reminder>` restating the original task appears every ~32K tokens. Re-read it and check
+  that your next step still serves that task.
+- Your reasoning from earlier turns is not kept. Facts must come from tool output or files: re-check
+  anything you only concluded while thinking.
 - Do not run /compact manually unless a session is near the limit and idle.
 - Use /handoff + /new only for a deliberate session reset, not routine compaction.
 - A cold prompt above ~30K tokens costs minutes on this GPU. If a session already holds a huge

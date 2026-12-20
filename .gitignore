@@ -4,3 +4,8 @@
 __pycache__/
 .DS_Store
 tools/wakeupdas/wakeupdas
+
+# Private notes (local only)
+CLAUDE.md
+agentic-setup-modification-plan.md
+.serena/

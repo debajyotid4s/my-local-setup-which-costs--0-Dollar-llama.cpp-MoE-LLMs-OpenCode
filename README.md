@@ -1,367 +1,296 @@
 # Homelab Agentic Coding System
 
-A local-first coding agent for one NVIDIA GPU workstation. OpenCode orchestrates the work,
-`llama-server` serves Qwen4-35B-A3B, and a small plugin stack decides how much thinking each
-request gets. No API keys, no cloud inference, no vector database.
+A local coding agent on one NVIDIA GPU that aims to work inside the way Claude Code does. `llama-server` (llama.cpp)
+serves **Qwen4-35B-A3B UD-IQ4_XS** at 256K context. OpenCode runs the agent loop, and a small TypeScript plugin stack
+controls how much the model thinks, when the context compacts, and what it must never forget. One Go binary,
+`wakeupdas`, installs, deploys and runs all of it. There are no API keys, no cloud inference and no vector database.
 
 <img width="2560" height="1660" alt="homelab-agentic-diagram" src="https://github.com/user-attachments/assets/6c55b2ae-ea14-4da9-ad5f-2c0fc5b53877" />
 
+- **One model, two lanes.** Slot 0 holds the main session. Subagents, titles and `/btw` run on slot 1, so they never
+  evict the main session's prompt cache.
+- **Adaptive reasoning.** Each prompt gets a thinking tier (FAST / L0 / L1 / L2). Tool failures can raise the tier
+  mid-turn, and `/quick`, `/think` and `/deep` override it.
+- **Context that stays true.** Compaction runs only at a safe point, at 87.5% of the window. The original goal and
+  your requests are kept word for word in a task ledger that survives every compaction. A goal reminder comes back
+  every 32K tokens, and reasoning from earlier turns is dropped so it cannot steer new ones.
+- **Claude Code-style workflow.** `/btw` side questions, background shells for long commands, `/plan` → work →
+  `/verify`, read-only `researcher` and `reviewer` subagents, and file-based memory.
+- **Tools.** Shell, files and git, behind permission rules. MCP servers: Context7, Playwright, Serena, arXiv, Hugging
+  Face and GitHub (read-only). Optional Docker isolation for untrusted code.
 
-- **One model.** Qwen4-35B-A3B UD-IQ4_XS on llama.cpp, 512K context (1M native); one slot by default, opt-in parallel slots.
-- **Adaptive reasoning.** FAST/NORMAL/DEEP chosen per prompt, upgraded mid-turn when the work gets harder.
-- **Parallel thinking.** `deliberate` runs independent reasoning paths side by side; disagreement means "ask the user".
-- **Decision control.** Ask protocol and permission rules apply by default; the opt-in
-  read-before-edit ledger (`decision-gate`) refuses edits of files the model never read.
-- **File memory.** `.agent/HANDOFF.md` and `.agent/SCRATCH.md`, no database.
-- **Safe tools.** Shell, files, git; Context7 + Playwright MCP; Docker isolation for untrusted code.
-
-> This repo targets Qwen4-35B-A3B (UD-IQ4_XS). The earlier Ornith and Qwen 3.6 launchers were
-> removed; if you want another model, check its Hugging Face card and adapt the launcher yourself.
-
-Full design: [`docs/spec.md`](docs/spec.md). Phase status: [`docs/setup-phases.md`](docs/setup-phases.md).
+How it compares with Claude Code, area by area: [`docs/claude-code-comparison.md`](docs/claude-code-comparison.md).
 
 ## Requirements
 
 | Item | Minimum | Notes |
 |---|---|---|
-| GPU | 16 GB VRAM | Developed on Tesla V100 (sm_70) |
-| System RAM | 16 GB | 32 GB comfortable |
-| OS | Debian/Ubuntu | Scripts use `apt-get` |
-| CUDA | 12.x | Volta requires 12.x; newer GPUs accept 12.x or 13.x |
-| Disk | ~35 GB free | Model is ~32 GB (two GGUF shards) + build output + headroom |
-| Docker | Optional | Only for isolated execution and the server image |
+| GPU | 16 GB VRAM | Developed on a Tesla V100-SXM2 16GB (sm_70) |
+| System RAM | 16 GB | 32 GB is comfortable; MoE experts live in host RAM |
+| OS | Debian / Ubuntu | `wakeupdas deps` uses `apt-get` |
+| CUDA | 12.x | Volta needs 12.x; newer GPUs accept 12.x or 13.x |
+| Disk | ~35 GB free | The model is ~32 GB in two GGUF shards |
+| Go | 1.24+ | Builds the CLI (standard library only) |
+| Docker | Optional | Isolated execution and the server image |
 
-The NVIDIA driver and CUDA toolkit must already be installed. `01-install-deps.sh` never installs
-CUDA for you.
+The NVIDIA driver and CUDA toolkit must already be installed; `wakeupdas` never installs CUDA.
 
 ## Quick start
 
 ```bash
-git clone <this-repo> homelab-agentic
+git clone https://github.com/debajyotid4s/my-local-setup-which-costs--0-Dollar-llama.cpp-MoE-LLMs-OpenCode.git homelab-agentic
 cd homelab-agentic
+(cd tools/wakeupdas && go build -o wakeupdas . && install -m755 wakeupdas ~/.local/bin/)
 
-./scripts/01-install-deps.sh                 # packages, hf CLI, OpenCode
-./scripts/02-build-llama-cpp.sh              # detects the GPU arch
-./scripts/03-download-model.sh               # ~32 GB, resumable
-./scripts/04-install-opencode-config.sh      # deploy config/ to ~/.config/opencode/
-./scripts/05-init-project.sh ~/code/myproject
+wakeupdas install              # deps → build → download → deploy, only the steps whose checks fail
+wakeupdas init ~/code/myproject
+wakeupdas up                   # fresh OpenCode config, then start the model
 ```
 
-`02` detects the compute capability from `nvidia-smi`; override it with
-`CMAKE_CUDA_ARCHITECTURES=86` when detection is wrong. `03` defaults to
-`unsloth/Qwen4-35B-A3B-GGUF` and `UD-IQ4_XS`; override with `MODEL_REPO`, `MODEL_QUANT`, or
-`MODEL_DIR`.
-
-Optional, for running untrusted code:
+Then, in another terminal:
 
 ```bash
-./scripts/06-install-docker-isolation.sh      # one-time; prompts for sudo
+cd ~/code/myproject && opencode
 ```
 
-## wakeupdas — one command for the whole loop
+`build` reads the compute capability from `nvidia-smi` (override with `CMAKE_CUDA_ARCHITECTURES=86`). `download`
+fetches `unsloth/Qwen4-35B-A3B-GGUF`, quant `UD-IQ4_XS`; override with `MODEL_REPO`, `MODEL_QUANT` or `MODEL_DIR`.
 
-`tools/wakeupdas` is a small Go CLI (stdlib only, no external installs) that wraps
-the scripts above — the scripts stay the single source of truth for flags and policy.
+## wakeupdas
 
-```bash
-cd tools/wakeupdas && go build -o wakeupdas . && install wakeupdas ~/.local/bin/
+`tools/wakeupdas` is the whole toolchain (ADR-026). Run it with no arguments for the menu.
 
-wakeupdas             # show the subcommand menu
-wakeupdas up          # auto-check → auto-fix what's missing → wake the LLM
-                      # simple logs on screen (errors/warnings only); full log
-                      # in ~/llm-server.log; prints model, context, OpenCode wiring
-wakeupdas stop        # graceful stop — run in any other terminal
-wakeupdas status      # health, model, context, OpenCode wiring, VRAM
-wakeupdas check       # preflight only: model shards, llama.cpp >= b12969, GPU,
-                      # deps, deployed config vs repo, port. --json; exit 1 on fail
-wakeupdas install     # run only the steps whose checks failed (01 -> 04), re-check
-```
+| Command | What it does |
+|---|---|
+| `up` | Reinstalls the OpenCode config from the repo, checks everything, fixes what is missing, starts llama-server, and shows warnings and errors only |
+| `stop` | Graceful stop from any terminal; saves slot 0 so the next `up` restores the session's cache |
+| `status [-w]` | Health, model, context, slot activity and prefill progress, OpenCode wiring, VRAM (`-w` keeps it live) |
+| `cancel` | Drops client connections so the server aborts a stuck request |
+| `check [--json]` | Preflight: model shards, llama.cpp build, GPU/CUDA, deps, config drift, port. Exits 1 on failure |
+| `install [--dry-run]` | Runs only the setup steps whose checks fail |
+| `deps` / `build` / `download` | Packages and OpenCode, the llama.cpp build, the model |
+| `deploy [--fresh]` | Copies `config/` to `~/.config/opencode/`; `--fresh` deletes the shipped files first |
+| `init <project>` | Adds `AGENTS.md`, `.agent/`, a project `opencode.json` and the reviewer agent; never overwrites |
+| `clean [--apply]` | Archives an old setup (dry run by default; never touches a folder holding a `.gguf`) |
+| `isolation` | One-time install of the Docker sandbox wrapper (asks for sudo) |
+| `bench context\|agents\|parallel` | Benchmarks; long, run them in the background |
+| `diagnose-cancel` | Shows whether a client disconnect frees the slot |
 
-Daily flow — two terminals, nothing else:
+### What `up` does on every start
 
-```bash
-terminal 1:  wakeupdas up       # loads the model, then stays quiet (simple logs)
-terminal 2:  wakeupdas stop     # when you are done
-```
+1. **Fresh config.** It deletes `opencode.json`, `AGENTS.md`, `commands/`, `agents/`, `plugins/`, any stray
+   `opencode.jsonc` / `config.json` and every `*.bak*` in `~/.config/opencode`, then copies each file again from
+   `config/`. Nothing stale survives. It keeps `node_modules` and `package*.json` (the plugin SDK), `service.json`
+   (OpenCode's service password) and `cli.json` (your TUI preferences). Use `--no-deploy` to skip this step.
+2. **Checks and auto-fix.** Anything that already matches is left alone. A failing check runs the matching setup step.
+3. **Start.** It launches llama-server with the plan from `LLM_*` variables, restores slot 0, and stays attached,
+   printing only warnings and errors. The full log goes to `~/llm-server.log`. If the server is already running, it
+   attaches instead.
 
-`up` keeps everything that already matches (a complete model, an in-sync config,
-an up-to-date build are never touched) and installs only what failed, then shows
-a connected summary: model id, context size, and whether the deployed OpenCode
-config actually points at this server (`✓ wired`).
+`up --print` shows the launch plan and the exact argv without starting anything. Restart open OpenCode sessions after
+`up` so they load the fresh config. Stop with `wakeupdas stop`, not Ctrl+C.
 
-It catches what used to fail late: a llama.cpp build without Qwen4 support,
-missing or truncated GGUF shards, a `~/.config/opencode` deployed from an older
-revision, CUDA 13 on PATH when sm_70 needs 12.x, a port held by another process.
-
-## Daily use
-
-Wake the model (its own terminal):
-
-```bash
-wakeupdas up
-```
-
-Check it before opening the agent:
-
-```bash
-curl -sf http://127.0.0.1:8080/health
-curl -sf http://127.0.0.1:8080/v1/models | jq '.data[0].id'
-curl -sf http://127.0.0.1:8080/slots | jq '.[0].n_ctx'
-```
-
-Then work in a project:
-
-```bash
-cd ~/code/myproject
-opencode
-```
-
-Stop cleanly when done (from any terminal):
-
-```bash
-wakeupdas stop
-pgrep -af llama-server        # no output means no orphan
-```
-
-## How it works
+## How a request flows
 
 ```
 OpenCode (TUI / CLI)
-  ├─ prompt hook      classify FAST | NORMAL | DEEP
-  ├─ context hook     keep the policy for tool continuations
-  ├─ http.request     upgrade gates + thinking budget
-  └─ http.response    tap SSE reasoning; optional reasoning_end
+  ├─ prompt hook      classify FAST | L0 | L1 | L2  (effort:<tier> from /quick /think /deep wins)
+  ├─ context hook     task ledger, goal reminder, drop reasoning before the last user message
+  ├─ http.request     upgrade gates, thinking budget, slot pin (id_slot)
+  └─ http.response    tap the reasoning stream; the loop guard cuts repeated reasoning
         │
         ▼
-llama-server :8080/v1   Qwen4-35B-A3B UD-IQ4_XS, --parallel 1
+llama-server :8080/v1   slot 0 = main session · slot 1 = subagents, titles, /btw
 ```
 
-Tool calls are executed by OpenCode directly. Context compaction runs only at a safe point
-(`deferred-compaction`, ~475K tokens of the 512K window). See [`docs/architecture.md`](docs/architecture.md).
+Tool calls never re-classify the prompt; they only feed the gates. Upgrades are one-way within a turn. Explicit
+`reasoning_effort`, `thinking_budget_tokens` or `enable_thinking` from a user variant pass through untouched. Decisions
+are logged to `~/.local/share/opencode/adaptive-reasoning.log`. Full design: [`docs/spec.md`](docs/spec.md) and
+[`docs/architecture.md`](docs/architecture.md).
 
-## Adaptive reasoning
+### Thinking tiers
 
-| Tier | Turn start | Continuation step | Assign when |
+| Tier | First request | Later steps | Assigned when |
 |---|---:|---:|---|
-| FAST | off | off | greeting, ack, agent meta-question; no plausible tool use |
-| L0 | 4,096 | 1,024 | default for all real work |
-| L1 | 10,240 | 4,096 | "think hard/deeply/through", a named structure, or the failure gate |
+| FAST | 0 | 0 | Greeting, acknowledgement, question about the agent; no plausible tool use |
+| L0 | 4,096 | 2,048 | Default for real work |
+| L1 | 12,288 | 4,096 | "think hard", a named structure, a substantial task (investigate, multi-file, race/leak), or the failure gate |
 | L2 | 32,768 | 10,240 | "ultrathink", "think harder", "max effort" |
 
-The failure gate raises a turn to L1 on two consecutive failed tools or three identical calls, and drops it back after three
-consecutive successes. Round count is not a difficulty signal (ADR-022/023). Every prompt is classified afresh; explicit
-`reasoning_effort` / `thinking_budget_tokens` / `enable_thinking` from a user variant passes through untouched. Repeated
-reasoning is cut through `/v1/chat/completions/control`; an identical tool failure twice injects a "change approach" notice.
-Everything the plugin never rewrites (scripts, titles, compaction, direct API clients) is bounded server-side by
-`LLM_REASONING_BUDGET=2048` with a wrap-up message.
+FAST keeps thinking enabled with a zero budget rather than turning it off, because the thinking flag is part of the
+cached prompt prefix; switching it would throw the cache away on every tier change (ADR-026). The failure gate raises
+a turn to L1 after two consecutive failed tools or three identical calls. Requests the plugin never rewrites are
+capped server-side by `LLM_REASONING_BUDGET=2048`.
 
-Decisions are logged to `~/.local/share/opencode/adaptive-reasoning.log`. Details:
-[`config/plugins/adaptive-reasoning/README.md`](config/plugins/adaptive-reasoning/README.md).
+### Context, compaction and memory
 
-## Starting clean (retire an old setup, keep the models)
+- **Compaction** is the `deferred-compaction` plugin, never OpenCode's auto mode. It triggers at 87.5% of the window
+  (229,376 of 262,144 tokens) and waits for a safe point, never in the middle of a tool chain.
+- **Task ledger.** The goal and every request are recorded word for word, together with the files touched. Each
+  compaction summary carries the ledger and keeps facts, paths, numbers and decisions exact.
+- **Goal reminder.** It is re-injected near the end of the context every 32K tokens, where a long-context model
+  attends best.
+- **Prompt cache.** An idle warm-up after each turn keeps the next turn's prefix cached (measured 0.34 s to first
+  token).
 
-Unzip this repo into a NEW folder and leave the old one until you are done. Then:
+| File | Scope | Rule |
+|---|---|---|
+| `~/.config/opencode/AGENTS.md` | Global | Agent rules for every session (from `config/AGENTS.global.md`) |
+| `<project>/AGENTS.md` | Project | What it is, how to run and test it |
+| `<project>/.agent/HANDOFF.md` | Project | ≤60 lines, rewritten at `/handoff`, loaded every session, git-excluded |
+| `<project>/.agent/SCRATCH.md` | Project | Append-only journal |
+| `<project>/.agent/PLAN.md` | Project | Written by `/plan`, checked by `/verify` |
+
+## Daily workflow
+
+- **`/plan <task>`** writes the goal, runnable done-when checks and ordered sub-tasks to `.agent/PLAN.md`, then
+  waits for your go-ahead.
+- **Retry limits.** The agent works one sub-task at a time. A failed check gets one hypothesis and one change, and
+  the agent stops after two attempts per hypothesis.
+- **`/verify`** runs every check, quotes the real output, calls the read-only `reviewer`, and reports MET / NOT MET.
+- **`/btw <question>`** answers from the current context on the side lane. It has no tools and is not written to
+  history.
+- **Long commands** (builds, servers, training, downloads) run through the shell tool with `background: true`.
+- **Effort overrides.** `/quick`, `/think` and `/deep` set the thinking tier for one prompt.
+- **`researcher`** is a global read-only subagent for investigation; it cannot edit files or run shell commands.
+
+## Lanes and slot persistence
+
+`LLM_PARALLEL=2` (the default) gives one `--kv-unified` pool of `LLM_CTX + LLM_SIDE_CTX` (256K + 128K), with each slot
+capped at `LLM_CTX` and `--no-cache-idle-slots`. Without that flag, idle-slot caching would clear the main slot.
+Keep one active main session at a time, because two TUIs share slot 0. `LLM_PARALLEL=1` returns to a single slot.
+`LLM_PARALLEL=3+` adds side lanes for `deliberate` and `bench parallel`.
+
+`wakeupdas stop` saves slot 0 to `$LLM_SLOT_DIR/main.slot` when it holds at least `LLM_SLOT_MIN_TOKENS`, and `up`
+restores it. A restart therefore does not re-prefill the session you were in.
 
 ```bash
-./scripts/00-clean-old-setup.sh                    # dry run: lists what it would move, changes nothing
-./scripts/00-clean-old-setup.sh --apply --llama all --keep-auth
-# add --system to also remove the docker wrapper and its sudoers rule (asks for sudo)
+curl -s localhost:8080/props | jq .total_slots                    # 2
+grep ' route ' ~/.local/share/opencode/adaptive-reasoning.log     # "route generate ...: slot 1"
 ```
 
-It MOVES the old OpenCode config, data, state, cache, `~/llm-server.log*` and (with `--llama all`) `~/llama.cpp` into
-`~/old-setup-archive-<time>/`; it deletes nothing, refuses to touch any folder that contains a `.gguf` file or your model
-directory, and leaves the opencode binary, apt packages, pipx/`hf`, shell rc files and per-project files alone (rc files
-and systemd units are only reported). `--keep-auth` leaves OpenCode's provider logins in place. Remove the archive yourself
-once you are sure. Quit OpenCode first (the script refuses otherwise); it stops llama-server itself.
+## MCP servers
 
-Then install: `01-install-deps.sh` (skip if already done), `02-build-llama-cpp.sh` (needed after `--llama all`; a fresh
-clone also gives a current build), skip `03` while the GGUF is at `~/models/qwen4/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf`,
-`04-install-opencode-config.sh`, `06-install-docker-isolation.sh` if you use the isolated runner, `05-init-project.sh <project>`
-per project, then `wakeupdas up`. `opencode --version` must be 2.x.
+| Server | Runs as | Notes |
+|---|---|---|
+| Context7 | remote | Library documentation |
+| Playwright | `npx @playwright/mcp` | Browser automation |
+| Serena | `uvx` from git, `--context opencode --project-from-cwd` | Symbol-level code navigation; the first start builds from git (up to 5 min) |
+| arXiv | `uvx arxiv-mcp-server` | Paper search and reading; cache in `~/.arxiv-mcp-server` |
+| Hugging Face | remote, `Bearer {env:HF_TOKEN}` | Models, datasets, Spaces |
+| GitHub | remote, read-only (`X-MCP-Readonly`) | Disabled until a token is set |
 
-## Working loop (project tasks, model scripts)
+To enable GitHub:
+1. Create a fine-grained read-only token and `export GITHUB_MCP_TOKEN=...` in your shell profile.
+2. Remove `"disabled": true` from the `github` entry in `config/opencode.json`.
+3. Run `wakeupdas up` (or `deploy`).
 
-`/plan <task>` frames the goal, writes runnable done-when checks and ordered sub-tasks to `.agent/PLAN.md`, asks about
-anything that is yours to decide, and stops for your go-ahead. The agent then works one sub-task at a time and
-keeps the plan current. A failed check means one hypothesis, one change, a rerun, and after 2 attempts per hypothesis
-(3 hypotheses per sub-task) it stops and reports. `/verify` runs every check, quotes real output, calls `reviewer`,
-and reports MET / NOT MET. For Python train/eval/infer files the rules in `config/AGENTS.global.md` require shared
-preprocessing and model modules, a `--smoke` mode (CPU, 2 steps, checkpoint round-trip) and no real GPU training while
-the llama.cpp server holds the card. This is prompting and structure: how well the model follows it is unmeasured
-(ADR-015, Phase 6).
+Tokens are read only from the environment through `{env:...}`. Check the servers with `opencode mcp list`.
 
-Optional plugins (parallel `deliberate`, `decision-gate`, `/stop`) install only with
-`OPENCODE_EXTRAS=1 ./scripts/04-install-opencode-config.sh`.
+## Configuration
 
-## Parallel mode (opt-in)
+`config/` is the source of truth; `up` and `deploy` copy it to `~/.config/opencode/`. The launcher reads `LLM_*`
+variables (parsed in `tools/wakeupdas/launch.go`):
 
-```bash
-LLM_PARALLEL=4 ./scripts/qwen4-35b-a3b/llm-up.sh 2>&1 | tee -a ~/llm-server.log
-curl -s localhost:8080/slots | jq length        # 4
-nvidia-smi --query-gpu=memory.free --format=csv  # want >= 400 MiB at idle
-./scripts/bench-parallel.sh                      # aggregate tokens/s for 1..4 concurrent requests
-```
+| Variable | Default | Effect |
+|---|---|---|
+| `LLM_CTX` | `262144` | Main context window; OpenCode's `limit.context` must stay ≤ this |
+| `LLM_SIDE_CTX` | `131072` | Extra pool tokens shared by the side lanes |
+| `LLM_PARALLEL` | `2` | Slots; `>1` adds `--kv-unified --no-cache-idle-slots` |
+| `LLM_NCMOE` | `22` | MoE layers whose experts stay in host RAM; raise on CUDA OOM |
+| `LLM_UBATCH` / `LLM_BATCH` | `1024` / `2048` | Micro-batch / batch (ubatch 2048 runs out of VRAM at load) |
+| `LLM_KV_K` / `LLM_KV_V` | `q4_0` / `q4_0` | KV cache quantisation |
+| `LLM_MOE_CACHE_MIB` | `512` | VRAM cache for CPU-resident experts |
+| `LLM_CACHE_RAM` | `1536` | Host-RAM cap for the prompt cache (MiB) |
+| `LLM_REASONING_BUDGET` | `2048` | Thinking ceiling for requests the plugin never rewrites |
+| `LLM_SLOT_PERSIST` / `LLM_SLOT_DIR` / `LLM_SLOT_MIN_TOKENS` | `1` / `~/.cache/llama-slots` / `4096` | Slot 0 save and restore |
+| `LLM_THINKING` | `1` | `0` = non-thinking sampling |
+| `LLM_MODEL` / `LLM_PORT` | — | Override the GGUF path / port |
 
-All slots share the one 512K pool (`--kv-unified`), so the main session plus the other slots' prompts must stay
-below `LLM_CTX`. Slot 0 serves the main agent; `deliberate` pins to slots 1-3, and parallel subagent calls land on the
-free slots. If load fails with CUDA OOM, raise `LLM_NCMOE` or lower `LLM_MOE_CACHE_MIB`; if the bench shows little gain,
-go back to `LLM_PARALLEL=1` (nothing else changes; `deliberate` then refuses).
+Never add `--reasoning-budget` by hand: the plugin owns per-request budgets. The opt-in plugins (`deliberate`,
+`decision-gate`, `/stop`) install with `OPENCODE_EXTRAS=1 wakeupdas up`.
 
 ## Benchmarks
 
 ```bash
-./scripts/bench-context.sh    # per context size: TTFT, prefill/decode tok/s, peak VRAM/RAM,
-                              # prompt-cache reuse, needle QA (5 sizes, ~1.6 h; one size = smoke)
-./scripts/bench-agents.sh     # reasoning-controller A/B: 5 small tasks × {on, ADAPTIVE_REASONING_DISABLE=1}
-./scripts/bench-parallel.sh   # concurrent decode throughput (needs LLM_PARALLEL>1)
+wakeupdas bench context    # TTFT, prefill/decode tok/s, peak VRAM/RAM, cache reuse, needle QA per size
+wakeupdas bench agents     # 5 graded tasks × {controller on, ADAPTIVE_REASONING_DISABLE=1}
+wakeupdas bench parallel   # concurrent decode throughput (needs LLM_PARALLEL>1)
 ```
 
-Methodology and results live in [`docs/benchmarks.md`](docs/benchmarks.md); conclusions are ADRs in
-[`docs/decisions.md`](docs/decisions.md).
+Measured on the V100 (details in [`docs/benchmarks.md`](docs/benchmarks.md)):
 
-Headline results (measured 2026-12-06 on this machine):
+- **Throughput (2026-12-20, current defaults `LLM_NCMOE=22`, `LLM_UBATCH=1024`):** ~746 tok/s prefill and ~30 tok/s
+  decode, up from 406 and 20.
+- **Free VRAM:** ≥584 MiB with a 163K main prompt and a concurrent side request.
+- **Needle retrieval (2026-12-06):** found the needle at every depth tested, up to a 524K window.
+- **Budgets are real:** `thinking_budget_tokens` is enforced server-side (ADR-021).
 
-- Prefill degrades 517 → 303 tok/s from 32K to the full 524K window (TTFT ≈ 28.8 min at 524K);
-  decode degrades 33 → 9 tok/s as the KV grows; peak VRAM is flat because the launcher
-  preallocates the whole window at boot.
-- Needle-in-haystack retrieval succeeded at every depth tested, including 524K.
-- `thinking_budget_tokens` is enforced server-side, not by the template (ADR-021): a 250-token
-  budget produced an answer in 1477 tokens; without a budget the model spent all 3000 tokens on
-  reasoning and never answered.
-- Controller A/B (ADR-022): 5/5 task correctness in both conditions, but the plugin was slower on
-  every task — a one-line bug-fix took 783 s with the controller vs 39 s without, because the
-  4-tool-round gate upgraded the trivial fix to DEEP. No correctness gain measured on this easy
-  set; gate thresholds stay until a harder graded set justifies them.
-
-## Decisions and evidence
-
-The agent is told, and mechanically held, to ask instead of guess: static protocol in the system prompt, the
-`deliberate` verdict (`split`/`needs_user` means ask), a read-before-edit ledger, and permission rules that ask before
-dependency changes, history rewrites, config/lock files and anything outside the project. See
-`config/plugins/decision-gate/README.md` and ADR-014. The rules are in `config/opencode.json`; loosen a rule there if it asks too often.
+Decisions and their evidence are in [`docs/decisions.md`](docs/decisions.md) (ADR-001 to ADR-026).
 
 ## Interrupting a turn
 
-OpenCode's interrupt needs the key pressed twice within about a second ("esc again to interrupt"), and two Escapes that
-arrive together are read as one key, which is easy to hit in a VS Code terminal. Order of attempts: Esc, short pause, Esc;
-then `/stop`; then `scripts/llm-cancel.sh`; then `llm-stop.sh` + `llm-up.sh`. Run `scripts/diagnose-cancel.sh` once: it
-tells you whether llama.cpp frees a slot on disconnect (then the problem is the keystroke path), or not (use `llm-cancel.sh`).
-`scripts/llm-status.sh [-w]` shows slot state and live prefill progress, so a running prefill is never invisible.
-The adaptive-reasoning log records `abort: slot released Ns after interrupt` or `abort: slot STILL BUSY` after every abort.
-Optional extra key (tui.json): `{"$schema":"https://opencode.ai/tui.json","keybinds":{"session_interrupt":["escape","ctrl+g"]}}`.
+Press Esc, pause, then Esc again. If the turn keeps running, try `/stop` (extras), then `wakeupdas cancel`, then
+`wakeupdas stop` and `wakeupdas up`. `wakeupdas status -w` shows live slot state, and `wakeupdas diagnose-cancel`
+tells you which layer fails.
 
-## Memory
+## Docker
 
-| File | Scope | Rule |
-|---|---|---|
-| `~/.config/opencode/AGENTS.md` | Global | Completion protocol, every session |
-| `<project>/AGENTS.md` | Project | What it does, how to run and test |
-| `<project>/.agent/HANDOFF.md` | Project | ≤60 lines, rewrite at handoff, git-excluded |
-| `<project>/.agent/SCRATCH.md` | Project | Append-only journal, read with `tail -n 40` |
-
-`05-init-project.sh` creates the project files, the read-only Reviewer agent
-(`.opencode/agents/reviewer.md`), and excludes `.agent/` from git.
-
-## Configuration
-
-Global config lives in `config/` and is deployed to `~/.config/opencode/`. The launcher is
-configured with environment variables:
-
-| Variable | Default | Effect |
-|---|---|---|
-| `LLM_CTX` | `524288` | Context window; `262144` saves ~1.4 GB VRAM, `65536` fits the prompt cache |
-| `LLM_NCMOE` | `24` | MoE layers whose experts stay in host RAM; lower = more VRAM |
-| `LLM_UBATCH` / `LLM_BATCH` | 512 / 2048 | Micro-batch / batch |
-| `LLM_KV_K` / `LLM_KV_V` | `q4_0` / `q4_0` | KV cache quantisation |
-| `LLM_MOE_CACHE_MIB` | `512` | VRAM cache for CPU-resident experts; lower on OOM |
-| `LLM_CACHE_RAM` | `1536` | Host-RAM cap for the idle prompt cache (MiB) |
-| `LLM_REASONING_BUDGET` | `2048` | Fallback thinking ceiling for requests the plugin never rewrites (scripts, titles, compaction) |
-| `LLM_PARALLEL` | `1` | Slots. `>1` adds `--kv-unified`; slot 0 = main agent (see Parallel mode) |
-| `LLM_THINKING` | `1` | `0` = non-thinking sampling (0.7 / 0.8) |
-| `LLM_MODEL` / `LLM_PORT` | — | Override GGUF path / port |
-
-Do not set `--reasoning-budget` in the launcher: the adaptive controller owns per-request budgets.
-Keep OpenCode's `limit.context` at or below `LLM_CTX`. A full-window prompt state at 512K is several
-GiB, above `LLM_CACHE_RAM=1536`; llama.cpp skips saving states above the cap, so very long sessions
-re-prefill after a slot switch. Use `LLM_CTX=65536` when you need the cache more than the window, or
-raise `LLM_CACHE_RAM` only if host RAM allows. Resource safety: if the host reboots under load, raise
-`LLM_NCMOE`, lower `LLM_CTX`, and add swap. The launcher keeps mmap and applies no cgroup cap.
+- **Server image.** Build with `docker build --build-arg CMAKE_CUDA_ARCHITECTURES=70 -t local-llm-opencode .` and run
+  with `--gpus all -p 127.0.0.1:8080:8080`, mounting the model read-only. OpenCode stays on the host.
+- **Untrusted code.** After `wakeupdas isolation`, run `sudo -n /usr/local/bin/opencode-isolated <command>`. The
+  workspace is mounted read-only with `--network none`, and the agent never gets the Docker socket.
 
 ## Repository layout
 
 ```
 .
-├── Dockerfile                     llama-server image (OpenCode stays on the host)
-├── README.md
-├── docs/                          spec, architecture, decisions, phase checklist
-├── config/
-│   ├── opencode.json              provider, permissions, MCP, compaction
-│   ├── AGENTS.global.md           global completion protocol
-│   ├── commands/                  handoff.md, plan.md, verify.md
-│   ├── project-templates/         used by 05-init-project.sh
+├── config/                        deployed to ~/.config/opencode by `up` / `deploy`
+│   ├── opencode.json              provider, permissions, MCP, compaction, limits
+│   ├── AGENTS.global.md           global agent rules
+│   ├── commands/                  /plan /verify /handoff /quick /think /deep
+│   ├── agents/                    researcher (read-only)
+│   ├── project-templates/         used by `wakeupdas init`
 │   └── plugins/
-│       ├── deferred-compaction/
-│       ├── adaptive-reasoning/
-│       ├── deliberate/            parallel multi-path reasoning tool
-│       ├── decision-gate/         ask protocol + read-before-edit ledger
-│       └── session-control/       /stop
-├── tools/
-│   └── wakeupdas/                  one-command CLI (Go): check, auto-fix, up, stop
-└── scripts/
-    ├── 00-clean-old-setup.sh
-    ├── 01-install-deps.sh
-    ├── 02-build-llama-cpp.sh
-    ├── 03-download-model.sh
-    ├── 04-install-opencode-config.sh
-    ├── 05-init-project.sh
-    ├── diagnose-cancel.sh  llm-status.sh  llm-cancel.sh
-    ├── bench-parallel.sh  bench-context.sh  bench-agents.sh
-    ├── bench-tasks/{t1-bugfix,t2-feature,t3-longctx,t4-testreport,t5-trivial}/
-    ├── 06-install-docker-isolation.sh
-    ├── docker-isolated.sh
-    └── qwen4-35b-a3b/{llm-up.sh,llm-stop.sh}
+│       ├── adaptive-reasoning/    tiers, budgets, loop guard, slot router, warm-up
+│       ├── deferred-compaction/   safe-point compaction, task ledger, goal reminder
+│       ├── deliberate/            parallel reasoning paths (opt-in)
+│       ├── decision-gate/         read-before-edit ledger (opt-in)
+│       └── session-control/       /stop (opt-in)
+├── tools/wakeupdas/               the Go CLI
+├── scripts/bench-tasks/           benchmark fixtures (t1–t5)
+├── docs/                          spec, architecture, decisions, phases, benchmarks, comparison
+└── Dockerfile                     llama-server image
 ```
-
-## Docker
-
-Two separate uses:
-
-- **Server image:** `docker build --build-arg CMAKE_CUDA_ARCHITECTURES=70 -t local-llm-opencode:latest .`
-  then run with `--gpus all -p 127.0.0.1:8080:8080` and the model mounted read-only. Default CMD is
-  Qwen4 UD-IQ4_XS at 512K.
-- **Untrusted code:** `sudo -n /usr/local/bin/opencode-isolated <command>` after
-  `06-install-docker-isolation.sh`. Workspace is mounted read-only, `--network none`, and the agent
-  never receives the Docker socket.
 
 ## Troubleshooting
 
 | Symptom | Fix |
 |---|---|
-| `no kernel image is available` | Rebuild for the right `CMAKE_CUDA_ARCHITECTURES` |
-| CUDA OOM at load | Raise `LLM_NCMOE`; lower `LLM_CTX` / `LLM_UBATCH` / `LLM_MOE_CACHE_MIB` |
-| Low GPU utilisation | Expected: experts run on CPU. Lower `LLM_NCMOE` |
-| Every turn re-reads history | Prompt state exceeds `LLM_CACHE_RAM` (log: `prompt state size ... exceeds cache size limit`); lower `LLM_CTX` or raise the cap. Do not edit `HANDOFF.md` mid-session |
-| First prompt takes minutes / "hello" waits | Check `curl -s localhost:8080/slots`; a large @-attachment or a queued request is pre-filling. Do not @-attach notebooks or datasets. |
-| ESC does not stop a prompt | See Interrupting a turn: Esc, pause, Esc; `/stop`; `scripts/llm-cancel.sh`; restart. `scripts/diagnose-cancel.sh` tells which layer fails |
-| Request dies after ~5 min | `headerTimeout` and `chunkTimeout` must be `false` |
-| Tool calls arrive as text | Ensure `--jinja`; re-download the GGUF |
+| `no kernel image is available` | Rebuild with the right `CMAKE_CUDA_ARCHITECTURES` |
+| CUDA OOM at load | Raise `LLM_NCMOE`; lower `LLM_CTX`, `LLM_UBATCH` or `LLM_MOE_CACHE_MIB` |
+| Low GPU utilisation | Expected: experts run on the CPU. Lower `LLM_NCMOE` if VRAM allows |
+| Every turn re-reads the history | Two main sessions share slot 0, or `HANDOFF.md` / `AGENTS.md` was edited mid-session |
+| First prompt takes minutes | A large @-attachment or a queued request is pre-filling; check `wakeupdas status -w` |
+| Request dies after ~5 min | `headerTimeout` and `chunkTimeout` must be `false` in the provider settings |
+| Tool calls arrive as text | `--jinja` must be on; re-download the GGUF |
 | Port 8080 busy | `wakeupdas stop`, or set `LLM_PORT` and update `baseURL` |
-| `apt-get update` fails on a third-party repo | `01` warns and continues; fix or remove that repo if install still fails |
-| Config ignored | `opencode --version` must be 2.x |
-| No policy log lines | Check `~/.local/share/opencode/adaptive-reasoning.log`; reload plugins |
+| New config not picked up | Restart the OpenCode session; `wakeupdas check` must show config in sync |
+| `opencode mcp list` says "No MCP servers configured" | The first call starts the background service; run it again |
+| No policy log lines | Check `~/.local/share/opencode/adaptive-reasoning.log`; restart OpenCode |
 
 ## Development
 
+Plugins are plain TypeScript tested with `node:test` through `tsx` (no build step). The CLI is standard-library Go.
+
 ```bash
 cd config/plugins/adaptive-reasoning
-npx -y tsx reasoning-policy.test.ts
-npx -y tsx reasoning-loop-guard.test.ts
-npx -y tsx adaptive-reasoning.test.ts
+for t in *.test.ts; do npx -y tsx "$t"; done
+cd ../deferred-compaction && for t in *.test.ts; do npx -y tsx "$t"; done
 cd ../deliberate && npx -y tsx deliberate.test.ts
 cd ../decision-gate && npx -y tsx decision-gate.test.ts
-cd ../../tools/wakeupdas && go test ./...
+cd ../../../tools/wakeupdas && go vet ./... && go test ./...
 ```
 
-`deferred-compaction` has its own tests in its README. Record design changes in
-[`docs/decisions.md`](docs/decisions.md) and update [`docs/setup-phases.md`](docs/setup-phases.md)
-when acceptance checks pass.
+Record design changes as an ADR in [`docs/decisions.md`](docs/decisions.md) and tick
+[`docs/setup-phases.md`](docs/setup-phases.md) when an acceptance check passes.

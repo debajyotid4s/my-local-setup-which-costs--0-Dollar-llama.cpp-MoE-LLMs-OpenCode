@@ -4,7 +4,7 @@
 // Escape bytes that arrive together are read as one key (anomalyco/opencode#67359), which is
 // easy to trigger in a VS Code terminal. /stop calls the same server API (session.interrupt).
 // Whether a slash command is handled while a turn is running depends on the OpenCode build:
-// if it queues behind the turn, use scripts/llm-cancel.sh instead.
+// if it queues behind the turn, use `wakeupdas cancel` instead.
 import { Plugin } from "@opencode/plugin"
 
 export default Plugin.define({

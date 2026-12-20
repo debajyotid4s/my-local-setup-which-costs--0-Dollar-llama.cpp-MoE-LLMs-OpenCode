@@ -344,3 +344,124 @@ cache reuse is measured.
 Consequence: live A/B and VRAM numbers are recorded in `docs/benchmarks.md`; the tier matrix and
 fallback are verified by the plugin and launcher tests. The +512 MiB VRAM gain and the decode cost
 of the smaller MoE cache are measured, not assumed.
+
+## ADR-024 — 256K window, compaction at 87.5%, task-category L1 and an explicit effort override
+
+The 512K window did not fit this host. On 2026-12-20 the running server (512K, `LLM_NCMOE=24`) showed
+682 MiB free VRAM and 7.5 GiB of swap in use on a 16 GB-RAM machine (i3-10100, 4C/8T), and ADR-023's
+benchmark measured decode falling from 33 to 9 tok/s as the KV grew. `LLM_CTX` drops to 262,144
+(~1.4 GiB less Q4_0 KV), with OpenCode `limit.context/input/output = 262144/229376/32768`.
+
+Compaction: the owner fixed the threshold at 87.5% of `limit.context` (229,376 tokens, equal to
+`limit.input`) and ruled out anything lower. The plugin default, its fallback limit and the launcher's
+informational value now agree (they were 475K/524K in the plugin vs 75% in the launcher). Risk accepted:
+a tool loop that crosses the threshold mid-turn only compacts at the next safe point, so the 32K output
+reserve is the only headroom. The compaction watchdog drops from 120 to 60 minutes (cold ~230K prefill).
+
+Reasoning tiers follow the modification plan: L0 4,096 start / 2,048 step (was 1,024: warm steps were
+cut off mid-decision), L1 12,288 / 4,096, L2 unchanged at 32,768 / 10,240. L1 also starts on a narrow
+task category (investigate, research, compare options/trade-offs, across the codebase, multi-file,
+migrate from/to, race condition, deadlock, memory leak, flaky test, performance regression). A
+leading `effort:<fast|l0|l1|l2>` tag, written by the new `/quick`, `/think` and `/deep` commands,
+overrides every other signal, so the user has a deterministic way to set depth. Workflow-phase
+signals stay out: the plugin has no trustworthy phase input.
+
+Model: UD-IQ4_XS stays. The comparison in `agentic-setup-modification-plan.md` gives it the best
+accuracy of the 4-bit quants (95.2% vs BF16 95.3%), every alternative is larger, host RAM is
+already swapping, and the disk has 36 GB free, too little to hold a second ~33 GB quant for an A/B.
+
+Install hygiene: `04-install-opencode-config.sh` deploys every command and core-plugin source by
+glob (matching `wakeupdas check`) and keeps one `<file>.bak` instead of a new timestamped copy per
+run; 29 stale backups, the V1 `@opencode-ai/plugin` SDK, `~/opencode-v1-backup` and the V1
+`~/.opencode` config were removed.
+
+Consequence: the 256K VRAM/RAM numbers and a live compaction at 229,376 must be recorded in
+`docs/setup-phases.md`; L1/L2 latency on the category trigger is unmeasured (ADR-022 risk).
+
+
+## ADR-025 — Two lanes: the main session keeps slot 0, side requests get their own slot
+
+Context: `~/llm-server.log` (~22k requests) showed the main cost of the single slot. A main session at 85–120K
+tokens was evicted by a small request (title, subagent, `generate`; 400–2,500 tokens), and the next main turn
+re-prefilled from zero: 187 prefills above 50K tokens, 135K average, about 1,338 minutes of prefill at ~310 tok/s.
+Of the ≥20K-token cold prefills, 66 were slot switches and 35 followed server restarts. The prompt-cache fallback
+cannot help, because a 256K state (~2.5 GiB) exceeds `--cache-ram 1536` and llama.cpp skips the save.
+
+Decision:
+- `LLM_PARALLEL=2` is the default. `--kv-unified` pool of `LLM_CTX + LLM_SIDE_CTX` (256K + 128K), each slot capped at
+  `LLM_CTX` with `--kv-unified-per-slot`. `--no-cache-idle-slots` is mandatory: with a unified KV, idle-slot caching
+  saves and clears an idle slot when another slot takes a task, which would wipe the main session.
+- `adaptive-reasoning/slot-router.ts` pins each request with `id_slot`. Root sessions (primary and compaction) go to
+  slot 0. Child sessions (subagents, found through `parentID`), titles and `generate` go to a sticky side slot
+  (least recently used of 1..N-1). It reads `total_slots` from `/props` (30 s cache) and pins nothing when the count
+  is 1 or unreadable. A caller's own `id_slot` wins. Explicit thinking variants keep their settings and only get the
+  pin. `ADAPTIVE_REASONING_SLOT_ROUTING=0` turns it off.
+- Slot persistence: `--slot-save-path $LLM_SLOT_DIR`. `llm-stop.sh` saves slot 0 to `main.slot` before SIGTERM (if
+  idle and ≥ `LLM_SLOT_MIN_TOKENS`); `llm-up.sh` restores it in the background once `/health` is ok.
+- `config/agents/researcher.md`: a global read-only research subagent (edit and shell denied), installed by 04 and
+  checked for drift by `wakeupdas check`. `AGENTS.global.md` drops the "no subagents above ~60K" rule, which existed
+  only because of eviction, and asks for one active main session at a time.
+- Shell rules: force-push, `shutdown` and `reboot` denied; `git reset --hard`, `git clean -f`, `git restore`,
+  `git branch -D`, `git stash drop`, recursive `chmod` and `chown` ask.
+
+Supersedes ADR-013's one-slot default; the opt-in N-slot mode, `deliberate` and slot 0 = main are unchanged.
+
+Risks: the 128K side pool is shared, so a main session above ~200K plus a subagent above ~128K can exhaust the pool;
+the pool's extra KV costs ~0.7 GiB of VRAM (to measure against the ≥400 MiB idle floor). Two root sessions (two
+TUIs or a script without `id_slot`) still share slot 0. Decode on two busy slots splits the GPU.
+
+Measured (docs/benchmarks.md, 2026-12-20): lanes load with 664 MiB free at idle and ≥584 MiB under a 163K main
+prompt plus a concurrent side request; routing and the slot save/restore round trip work. The same run moved the
+launcher defaults to `LLM_NCMOE=22` and `LLM_UBATCH=1024`: prefill 406 → 746 tok/s and decode 20 → 30 tok/s against
+24/512. Ubatch 2048 runs out of VRAM at load. The previous defaults (`LLM_NCMOE=24 LLM_UBATCH=512`) remain the fallback
+when VRAM is needed elsewhere.
+
+## ADR-026 — Context fidelity, thinking hygiene, cache-stable FAST, and one Go CLI
+
+Context: the owner wants the setup to work like Claude Code inside, not just look like it. Four gaps remained. First,
+after compaction the summary could drift from facts, and as the context grew the model lost the task it started with
+("thinking poisoning"). Second, stale reasoning from earlier turns stayed in the prompt. Third, the FAST tier switched
+`enable_thinking` off. Fourth, ~20 shell scripts duplicated logic that `wakeupdas` partly wrapped.
+
+Decision:
+- **Task anchor** (`deferred-compaction/anchor.ts`). A ledger `{goal, requests[], files[], checkpoints}` is kept per
+  session. On compaction it is frozen into the checkpoint as a `<task-ledger>` block, so the original goal and every
+  user request survive verbatim instead of being paraphrased. Every 32K tokens of growth (`CONTEXT_ANCHOR_STRIDE`), a
+  `<system-reminder data-anchor>` re-states the goal near the tail, where a long-context model attends best. The
+  compaction request gets `COMPACTION_RULES` as a final system message: keep facts, paths, numbers and decisions
+  verbatim, and mark anything unverified. `CONTEXT_ANCHOR=0` disables it.
+- **Thinking hygiene.** With `preserve_thinking=false`, reasoning before the last user message is scrubbed from
+  primary, compaction and `generate` requests (not from titles). This is what the Qwen4 template does natively. Old
+  chains of thought can no longer steer new turns, and they stop costing context.
+  `ADAPTIVE_REASONING_PRESERVE_THINKING=1` opts out.
+- **FAST = thinking on, budget 0.** `enable_thinking` is rendered into the first system block, so toggling it per tier
+  changed the prefix and invalidated the whole KV cache on every FAST↔L1 switch. FAST now keeps `enable_thinking: true`
+  with `thinking_budget_tokens: 0`. Thinking ends at once and the cached prefix is preserved.
+- **Idle warm-up.** After `session.execution.succeeded`, the plugin sends a one-token `generate` with the same tools
+  and kwargs (`ADAPTIVE_REASONING_WARM`, delay `ADAPTIVE_REASONING_WARM_DELAY_MS` = 2000). The next turn found its
+  prefix cached: 0.34 s to first token, measured live.
+- **/btw** stays OpenCode's native side question. It goes through `session.generate`, which the slot router already
+  pins to a side lane, so it never evicts slot 0. This matches Claude Code's `/btw`: no tools, no history write.
+- **Background shells.** `AGENTS.global.md` tells the agent to run long commands (builds, servers, training,
+  benchmarks, downloads) with the shell tool's `background: true`, not to poll them, and to treat a timed-out
+  foreground command that moved to the background the same way.
+- **One Go CLI.** Every shell script is ported into `tools/wakeupdas` and deleted: `deps`, `build`, `download`,
+  `deploy`, `init`, `clean`, `isolation` (the binary installed as `/usr/local/bin/opencode-isolated` runs the docker
+  sandbox when invoked under that name), `up/stop/status -w/cancel/diagnose-cancel` and `bench parallel|context|agents`
+  with Go verifiers. `up` spawns llama-server from `buildServerArgs`, a pure function unit-tested against fake
+  `--help` text. Its argv was checked byte-identical against the running server before the old launcher was removed.
+  `up --print` shows the plan without starting anything. Plugins stay TypeScript (no WASM: the plugin host is
+  TypeScript, and a Go/WASM bridge would add a build step without removing any risk).
+- **Fresh config on every start.** `wakeupdas up` (and `deploy --fresh`) deletes what the repo ships into
+  `~/.config/opencode` (`opencode.json`, `AGENTS.md`, `commands/`, `agents/`, `plugins/`), stray `opencode.jsonc` /
+  `config.json` and every `*.bak*`, then copies each file again with no backups. It keeps `node_modules`,
+  `package*.json`, `service.json` and `cli.json`. It refuses a target that is not named `opencode`, so no stale
+  config, removed plugin or old backup can shadow the repo. `--no-deploy` skips it.
+
+Supersedes ADR-019's "wrap, never reimplement": the scripts no longer exist, so the CLI is the single source.
+
+Risks: the ledger records user requests verbatim; only the goal, the last 20 requests and the last 60 files are
+rendered, so older middle requests rely on the checkpoint summary.
+Goal reminders cost a few hundred tokens per 32K. The warm-up uses a side request's worth of GPU time after every turn.
+OpenCode 2.6 adds native `warming` and new auto-compaction behaviour; re-check both against these plugins before
+upgrading from 2.4.5.

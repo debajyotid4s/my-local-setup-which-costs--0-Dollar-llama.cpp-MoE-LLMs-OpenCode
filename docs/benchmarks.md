@@ -99,3 +99,31 @@ check (hidden tests / grep against the final answer), never the model's own repo
 the run re-verified ✓. All rows come from runs with `--standalone` (the first A/B attempt ran
 against the persistent background service, which ignores per-run env — its "off" rows were
 invalid and are not shown).
+
+## ADR-025 lanes and launcher tuning (2026-12-20)
+
+Tesla V100 16 GB, i3-10100, 16 GB RAM; llama.cpp 0a069810e; Qwen4-35B-A3B UD-IQ4_XS; `--parallel 2 --kv-unified`
+pool 393,216 (256K main + 128K side), per-slot cap 262,144, q4_0 KV. Prefill: 25,941-token prompt, `cache_prompt:
+false`, second of two runs, thinking off. VRAM free measured at idle after load.
+
+| `LLM_NCMOE` | `LLM_UBATCH` | Prefill tok/s | Decode tok/s | VRAM free (idle) |
+|---|---|---|---|---|
+| 24 | 512 (old default) | 406 | 20.2 | 1,812 MiB |
+| 24 | 1024 | 592 | 20.4 | 1,496 MiB |
+| 24 | 2048 | — | — | OOM at load (4,259 MiB compute buffer) |
+| 22 | 512 | 451 | 29.1 | 980 MiB |
+| **22** | **1024 (new default)** | **746** | **30.4** | **664 MiB** |
+
+Stress on the new defaults: a 162,982-token prompt on slot 0 with an 11,646-token request on slot 1 started 60 s in.
+Both completed; free VRAM stayed between 584 and 664 MiB (182 samples). Main prefill averaged 486 tok/s while sharing
+the GPU. A follow-up on slot 0 reused 161,967 cached tokens, prefilled 1,033 in 2.7 s, and decoded at 21.1 tok/s at
+~163K context. The old single slot would have re-prefilled the whole prompt (~6 minutes) after the side request.
+
+Slot persistence round trip (17,057 tokens): save 7.2 s / 388 MB, erase, restore 0.68 s, then the same prompt
+prefilled 4 tokens instead of 17,055 (~60 s cold).
+
+Routing (live `opencode run`): adaptive-reasoning logged `route title …: slot 1 (title)` and `route primary …: slot 0
+(root primary)`, and the server log shows `selected slot by id (1)` then `(0)`.
+
+Restart persistence (scripts, not manual calls): `llm-stop.sh` saved a 163,127-token slot 0 in 4.3 s (1.51 GB),
+`llm-up.sh` restored it 3.4 s after `/health`, and the next request on slot 0 prefilled 4 tokens (cold: ~335 s).

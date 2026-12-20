@@ -15,9 +15,9 @@ stack table until Phase 4 evaluation names a need.
 | Component | Role |
 |---|---|
 | Qwen4-35B-A3B UD-IQ4_XS | Only inference model |
-| llama.cpp (b12375+) | Server, `--parallel 1`, `--no-context-shift`, `--jinja` |
+| llama.cpp (b12375+) | Server, `--parallel 2` lanes (`--kv-unified`, per-slot cap), `--no-context-shift`, `--jinja`, `--slot-save-path` |
 | OpenCode v2 | Session orchestration, tools, plugins |
-| deferred-compaction | Safe-point context compaction near 475K of 512K |
+| deferred-compaction | Safe-point context compaction at 87.5% (229,376) of 256K |
 | adaptive-reasoning | Per-request reasoning policy and upgrade gates |
 | Git / Docker | Change tracking / isolated untrusted execution |
 | Context7 / Playwright MCP | Phase 3: docs and browser |
@@ -40,8 +40,8 @@ Tool calls never re-classify the prompt; they only feed the upgrade gates.
 | Tier | Thinking | Turn start | Step | Assign when |
 |---|---|---|---:|---:|---|
 | FAST | off | off | off | greeting, ack, agent meta-question; no plausible tool use |
-| L0 | on | 4,096 | 1,024 | default for all real work |
-| L1 | on | 10,240 | 4,096 | named depth cue, named structure, prior-turn failure, or the failure gate |
+| L0 | on | 4,096 | 2,048 | default for all real work |
+| L1 | on | 12,288 | 4,096 | named depth cue, named structure, task category, prior-turn failure, or the failure gate |
 | L2 | on | 32,768 | 10,240 | "ultrathink", "think harder", "max effort" |
 
 Ambiguity is L0. FAST is a semantic exclusion of tool use. Upgrades are one-way **within a
@@ -59,6 +59,7 @@ twice with the same input also produces a synthetic "change approach" message. E
 - `<project>/.agent/HANDOFF.md`: ≤60 lines, rewritten at handoff, git-excluded.
 - `<project>/.agent/SCRATCH.md`: append-only journal, git-excluded.
 
-Agents: built-in Build, Plan, Explore; one custom read-only Reviewer per project. Delegation is
-sequential by default (one slot). `LLM_PARALLEL=N` is opt-in (ADR-013) and `deliberate` uses the
-extra slots; it refuses on a single slot.
+Agents: built-in Build, Plan, Explore; a global read-only Researcher (`config/agents/researcher.md`); one
+custom read-only Reviewer per project. Two lanes by default (ADR-025): slot 0 holds the main session and the
+adaptive-reasoning slot router pins subagents, titles and `generate` calls to slot 1, so delegation does not
+evict the main cache. `deliberate` uses slots 1..N-1 and refuses on a single slot (ADR-013).

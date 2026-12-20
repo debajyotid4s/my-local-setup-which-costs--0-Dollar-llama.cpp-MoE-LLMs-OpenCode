@@ -23,13 +23,24 @@ var simpleLogRe = regexp.MustCompile(`(?i)\b(error|fatal|warn|failed|failure|out
 const loadTimeout = 15 * time.Minute
 
 func cmdUp(args []string) error {
-	raw := false
+	raw, printOnly, noFix, noDeploy := false, false, false, false
 	var passthrough []string
-	for _, a := range args {
-		if a == "--raw" {
+argLoop:
+	for i, a := range args {
+		switch a {
+		case "--raw":
 			raw = true
-		} else {
-			passthrough = append(passthrough, a)
+		case "--print":
+			printOnly = true
+		case "--no-fix":
+			noFix = true
+		case "--no-deploy":
+			noDeploy = true
+		case "--":
+			passthrough = append(passthrough, args[i+1:]...)
+			break argLoop
+		default:
+			return fmt.Errorf("unknown up option %q (llama-server flags go after --)", a)
 		}
 	}
 	root, err := findRoot()
@@ -37,6 +48,33 @@ func cmdUp(args []string) error {
 		return err
 	}
 	port := serverPort()
+
+	if printOnly {
+		plan, err := planLaunch(passthrough, true)
+		if err != nil {
+			return err
+		}
+		for _, l := range plan.Summary {
+			fmt.Println(l)
+		}
+		fmt.Println("\n" + shellJoin(append([]string{plan.Server}, plan.Args...)))
+		return nil
+	}
+
+	// Every start reinstalls the OpenCode config from the repo: the managed files are deleted
+	// and copied fresh, so nothing stale (old opencode.json, backups, removed plugins) survives.
+	if !noDeploy {
+		cfg := opencodeConfigDir()
+		fmt.Println("OpenCode config: fresh install into", cfg)
+		n, err := freshDeploy(root, cfg, os.Getenv("OPENCODE_EXTRAS") == "1")
+		if err != nil {
+			return fmt.Errorf("config deploy: %w", err)
+		}
+		if err := ensurePluginSDK(cfg); err != nil {
+			return err
+		}
+		fmt.Printf("  copied %d files (restart open OpenCode sessions to load them)\n", n)
+	}
 
 	// Fast path: already serving.
 	if healthOK(port) {
@@ -50,10 +88,10 @@ func cmdUp(args []string) error {
 	}
 
 	// Preflight + auto-fix: everything that matches is kept, anything missing
-	// is installed by the same scripts `install` would run.
+	// is installed by the same steps `install` would run.
 	checks := runAllChecks(root)
 	if anyNotOK(checks) {
-		if anyStepNeeded(checks) {
+		if anyStepNeeded(checks) && !noFix {
 			fmt.Println("auto-fix (keeping everything that already matches):")
 			if _, err := runNeededSteps(root, checks, false); err != nil {
 				return err
@@ -67,9 +105,13 @@ func cmdUp(args []string) error {
 	}
 	printCheckSummary(checks)
 
-	// Log file: same default as llm-up.sh, but owned here so the whole
-	// stream (launch summary included) lands in one file. The script's own
-	// tee is disabled via the child env below.
+	plan, err := planLaunch(passthrough, false)
+	if err != nil {
+		return err
+	}
+
+	// Log file: this process owns it, so the launch summary and the whole server stream land in
+	// one file while the terminal only shows warnings and errors.
 	logPath := logFilePath()
 	var logf *os.File
 	if logPath != "" {
@@ -82,20 +124,16 @@ func cmdUp(args []string) error {
 		}
 	}
 
-	// Spawn the launcher. Own process group so a terminal Ctrl+C reaches only
-	// wakeupdas first; we forward it, keeping signal handling in one place.
-	script := filepath.Join(root, "scripts", "qwen4-35b-a3b", "llm-up.sh")
-	if _, err := os.Stat(script); err != nil {
-		return fmt.Errorf("script not found: %s", script)
-	}
+	// Spawn llama-server in its own process group so a terminal Ctrl+C reaches only wakeupdas
+	// first; we forward it, keeping signal handling in one place.
 	pr, pw, err := os.Pipe()
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command("bash", append([]string{script}, passthrough...)...)
+	cmd := exec.Command(plan.Server, plan.Args...)
 	cmd.Dir = root
 	cmd.Stdout, cmd.Stderr = pw, pw
-	cmd.Env = withEnv(os.Environ(), "LLM_LOG_FILE", "") // this process owns the log
+	cmd.Env = append(os.Environ(), plan.Env...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
 		pr.Close()
@@ -128,6 +166,9 @@ func cmdUp(args []string) error {
 			}
 			fmt.Println(line)
 		}
+	}
+	for _, l := range plan.Summary {
+		show(l)
 	}
 	lines := make(chan string, 512)
 	go func() {
@@ -195,8 +236,17 @@ func cmdUp(args []string) error {
 
 	// ── Phase 2: connected — show the summary, then stream simple logs ──────
 	printConnected(port, time.Since(started), logPath)
+	restored := make(chan string, 1)
+	if plan.Restore {
+		go func() { restored <- restoreMainSlot("http://127.0.0.1:" + port) }()
+	}
 	for {
 		select {
+		case r := <-restored:
+			show(r)
+			if !strings.HasPrefix(r, "WARN") {
+				fmt.Println(r)
+			}
 		case line, ok := <-lines:
 			if !ok {
 				lines = nil
@@ -354,7 +404,7 @@ func printCheckSummary(checks []Check) {
 	}
 }
 
-// logFilePath mirrors llm-up.sh's ${LLM_LOG_FILE-$HOME/llm-server.log}:
+// logFilePath is ${LLM_LOG_FILE-$HOME/llm-server.log}:
 // unset → default, set (even empty) → that value (empty disables).
 func logFilePath() string {
 	if v, ok := os.LookupEnv("LLM_LOG_FILE"); ok {
@@ -377,4 +427,17 @@ func withEnv(env []string, key, val string) []string {
 func isTTY(f *os.File) bool {
 	fi, err := f.Stat()
 	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+}
+
+// shellJoin quotes argv for display/copy-paste.
+func shellJoin(argv []string) string {
+	out := make([]string, len(argv))
+	for i, a := range argv {
+		if a != "" && !strings.ContainsAny(a, " \t\n'\"\\$`;&|<>()*?[]{}!#~") {
+			out[i] = a
+		} else {
+			out[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+		}
+	}
+	return strings.Join(out, " ")
 }
