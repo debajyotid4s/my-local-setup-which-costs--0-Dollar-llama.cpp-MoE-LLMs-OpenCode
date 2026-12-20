@@ -5,8 +5,6 @@ serves **Qwen4-35B-A3B UD-IQ4_XS** at 256K context. OpenCode runs the agent loop
 controls how much the model thinks, when the context compacts, and what it must never forget. One Go binary,
 `wakeupdas`, installs, deploys and runs all of it. There are no API keys, no cloud inference and no vector database.
 
-<img width="2560" height="1660" alt="homelab-agentic-diagram" src="https://github.com/user-attachments/assets/6c55b2ae-ea14-4da9-ad5f-2c0fc5b53877" />
-
 - **One model, two lanes.** Slot 0 holds the main session. Subagents, titles and `/btw` run on slot 1, so they never
   evict the main session's prompt cache.
 - **Adaptive reasoning.** Each prompt gets a thinking tier (FAST / L0 / L1 / L2). Tool failures can raise the tier
