@@ -1,4 +1,4 @@
-<img width="1400" height="1120" alt="architecture" src="https://github.com/user-attachments/assets/b0a3e9e7-2193-4b94-988b-596a174bf62d" /># Homelab Agentic Coding System
+# Homelab Agentic Coding System
 
 A local coding agent on one NVIDIA GPU that aims to work inside the way Claude Code does. `llama-server` (llama.cpp)
 serves **Qwen4-35B-A3B UD-IQ4_XS** at 256K context. OpenCode runs the agent loop, and a small TypeScript plugin stack
@@ -95,7 +95,9 @@ fetches `unsloth/Qwen4-35B-A3B-GGUF`, quant `UD-IQ4_XS`; override with `MODEL_RE
 
 ## Architecture
 
-<p align="center"><img src="docs/architecture.svg" alt="Architecture: OpenCode with the plugin stack talks HTTP+SSE to llama-server (slot 0 main, slot 1 side, unified KV pool) on a V100; wakeupdas deploys config and spawns the server" width="100%"></p>
+![Architecture: you talk to OpenCode (main agent, subagents, adaptive-reasoning and deferred-compaction plugins), which calls llama-server over HTTP/SSE (slot 0 main session, slot 1 side lane, unified KV pool, Qwen4-35B-A3B on a V100); memory files and MCP servers feed the agent; wakeupdas up rebuilds itself, mirrors the config, checks and starts the model](docs/architecture.png)
+
+Drawn in Lucidchart; the image is `docs/architecture.png`.
 
 ## How a request flows
 
@@ -270,7 +272,7 @@ tells you which layer fails.
 │       ├── decision-gate/         read-before-edit ledger (opt-in)
 │       └── session-control/       /stop (opt-in)
 ├── tools/wakeupdas/               the Go CLI
-├── scripts/bench-tasks/           benchmark fixtures (t1–t5)
+├── scripts/bench-tasks/           benchmark task prompts (t1–t5; t1/t2 code lives in benchfixtures.go)
 ├── docs/                          spec, architecture, decisions, phases, benchmarks, comparison
 └── Dockerfile                     llama-server image
 ```

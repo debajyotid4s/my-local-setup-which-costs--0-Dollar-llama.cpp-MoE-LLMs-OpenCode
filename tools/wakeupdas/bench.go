@@ -494,14 +494,9 @@ func setupTask(root, task, scratch, filler string) error {
 	if err := os.MkdirAll(scratch, 0o755); err != nil {
 		return err
 	}
-	src := filepath.Join(root, "scripts", "bench-tasks", task)
 	switch task {
 	case "t1-bugfix":
-		for _, f := range []string{"stats.py", "test_stats.py"} {
-			if err := copyFileMode(filepath.Join(src, f), filepath.Join(scratch, f), 0o644); err != nil {
-				return err
-			}
-		}
+		return writeT1Fixtures(scratch)
 	case "t3-longctx":
 		// ~23K tokens of filler with the fact planted at 60% depth, log-styled.
 		fb, err := os.ReadFile(filler)
@@ -528,7 +523,6 @@ func setupTask(root, task, scratch, filler string) error {
 
 // verifyTask is the independent check per task (formerly bench-tasks/*/verify.sh).
 func verifyTask(root, task, scratch, answer string) error {
-	src := filepath.Join(root, "scripts", "bench-tasks", task)
 	py := func(dir string, args ...string) error {
 		c := exec.Command("python3", args...)
 		c.Dir = dir
@@ -541,17 +535,13 @@ func verifyTask(root, task, scratch, answer string) error {
 	switch task {
 	case "t1-bugfix":
 		// The CODE must be fixed, not the test; the original test must still pass.
-		if err := py(scratch, "-c", `from stats import mean, median
-assert mean([1, 2, 3]) == 2.0, mean([1, 2, 3])
-assert mean([0, 0]) == 0.0, mean([0, 0])
-assert mean([10]) == 10.0, mean([10])
-assert median([1, 2, 3]) == 2, median([1, 2, 3])
-assert median([4, 1, 3, 2]) == 2.5, median([4, 1, 3, 2])`); err != nil {
+		if err := py(scratch, "-c", t1Verify); err != nil {
 			return err
 		}
 		return py(scratch, "test_stats.py")
 	case "t2-feature":
-		return py(scratch, filepath.Join(src, "verify_slugify.py"), scratch)
+		// Kept outside scratch so the model cannot edit the checker.
+		return py(filepath.Dir(scratch), "-I", "-c", t2Verify, scratch)
 	case "t3-longctx":
 		if !strings.Contains(answer, "03:17") {
 			return fmt.Errorf("no 03:17 in answer")
