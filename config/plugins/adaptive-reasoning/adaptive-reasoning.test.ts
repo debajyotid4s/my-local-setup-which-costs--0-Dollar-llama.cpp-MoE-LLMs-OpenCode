@@ -311,6 +311,7 @@ test("four tool rounds do not escalate (round count is not a difficulty signal)"
     assert.equal(body.reasoning_control, true)
     assert.equal(body.thinking_budget_tokens, 2048, "a long turn stays L0")
 
+    await handlers.prompt({ sessionID: "s6", prompt: { text: "fix the next bug" } })
     const next = { sessionID: "s6", model: MODEL, kind: "primary", request: request() }
     await handlers["http.request"](next)
     const nextBody = (await next.request.json()) as any
@@ -717,8 +718,89 @@ test("idle warm-up: a 1-token generate on the main slot after a root turn ends",
     emit({ type: "session.execution.succeeded", data: { sessionID: "s-other" } })
     await new Promise((r) => setTimeout(r, 30))
     assert.equal(warmBodies.length, 1)
+
+    // Compaction replaces the prefix with the summary: warm it when compaction ends.
+    await handlers["http.request"]({ sessionID: "s-warm", model: MODEL, kind: "compaction", request: request() })
+    emit({ type: "session.compaction.ended", data: { sessionID: "s-warm" } })
+    await waitFor(() => warmBodies.length === 2)
+    assert.equal(warmBodies[1].max_tokens, 1)
   } finally {
     delete process.env.ADAPTIVE_REASONING_WARM_DELAY_MS
+    cleanup()
+  }
+})
+
+test("an injected user-role notice mid-turn does not restart the turn budget", async () => {
+  const { ctx, handlers } = harness()
+  const cleanup = await definition.setup(ctx)
+  try {
+    await handlers.prompt({ sessionID: "s-notice", prompt: { text: "start the dev server and check it" } })
+    const send = async (messages: unknown[]) => {
+      const event = { sessionID: "s-notice", model: MODEL, kind: "primary", request: request({ messages }) }
+      await handlers["http.request"](event)
+      return ((await event.request.json()) as any).thinking_budget_tokens
+    }
+    const prompt = { role: "user", content: "start the dev server and check it" }
+    assert.equal(await send([prompt]), 4096, "turn start")
+    const afterTool = [prompt, { role: "assistant", tool_calls: [{ id: "t1" }] }, { role: "tool", content: "ok", tool_call_id: "t1" }]
+    assert.equal(await send(afterTool), 2048, "continuation")
+    // OpenCode posts e.g. "background shell exited (143)" as a user-role message.
+    const notice = { role: "user", content: "<system-reminder>Background shell sh_1 exited with code 143</system-reminder>" }
+    assert.equal(await send([...afterTool, notice]), 2048, "a notice is not a new prompt")
+    // The next real prompt starts a new turn.
+    await handlers.prompt({ sessionID: "s-notice", prompt: { text: "now add a test" } })
+    assert.equal(await send([...afterTool, notice, { role: "user", content: "now add a test" }]), 4096, "new prompt")
+  } finally {
+    cleanup()
+  }
+})
+
+test("FAST upgrades to L0 on its second request even when a notice hides the tool result", async () => {
+  const { ctx, handlers } = harness()
+  const cleanup = await definition.setup(ctx)
+  try {
+    await handlers.prompt({ sessionID: "s-fast", prompt: { text: "effort:fast what is 2+2" } })
+    const send = async (messages: unknown[]) => {
+      const event = { sessionID: "s-fast", model: MODEL, kind: "primary", request: request({ messages }) }
+      await handlers["http.request"](event)
+      return ((await event.request.json()) as any).thinking_budget_tokens
+    }
+    const prompt = { role: "user", content: "what is 2+2" }
+    assert.equal(await send([prompt]), 0, "FAST turn start")
+    const tool = [prompt, { role: "assistant", tool_calls: [{ id: "t1" }] }, { role: "tool", content: "4", tool_call_id: "t1" }]
+    assert.equal(await send([...tool, { role: "user", content: "<system-reminder>notice</system-reminder>" }]), 2048)
+  } finally {
+    cleanup()
+  }
+})
+
+test("a mid-turn user notice does not strip the turn's own reasoning (slot 0 prefix stays valid)", async () => {
+  const { ctx, handlers } = harness()
+  const cleanup = await definition.setup(ctx)
+  try {
+    const past = [
+      { role: "user", content: "earlier task" },
+      { role: "assistant", content: "done", reasoning_content: "old thoughts" },
+    ]
+    await handlers.prompt({ sessionID: "s-pi", prompt: { text: "run the server in the background" } })
+    const send = async (messages: unknown[]) => {
+      const event = { sessionID: "s-pi", model: MODEL, kind: "primary", request: request({ messages }) }
+      await handlers["http.request"](event)
+      return (await event.request.json()) as any
+    }
+    const prompt = { role: "user", content: "run the server in the background" }
+    const first = await send([...structuredClone(past), prompt])
+    assert.equal(first.chat_template_kwargs.preserve_thinking, true)
+    assert.equal(first.messages[1].reasoning_content, undefined, "past-turn reasoning stripped")
+
+    const step = { role: "assistant", reasoning_content: "this turn's plan", tool_calls: [{ id: "t1" }] }
+    const tool = { role: "tool", content: "started", tool_call_id: "t1" }
+    const notice = { role: "user", content: "<system-reminder>Background shell exited (143)</system-reminder>" }
+    const later = await send([...structuredClone(past), prompt, step, tool, notice])
+    assert.equal(later.chat_template_kwargs.preserve_thinking, true)
+    assert.equal(later.messages[1].reasoning_content, undefined, "past turn still stripped")
+    assert.equal(later.messages[3].reasoning_content, "this turn's plan", "current turn kept across the notice")
+  } finally {
     cleanup()
   }
 })

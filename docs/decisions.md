@@ -483,3 +483,50 @@ The Close step of the working loop and `/verify` check both rules, and `/verify`
 Risks: these are prompt rules with no mechanical gate, so a long session can drift; `/verify` catches it after the fact.
 A plugin that refuses writes over 200 lines would be a new component and waits for evidence that the rules are ignored.
 Notes live in the project's `docs/`, which is committed, unlike `.agent/`.
+
+## ADR-028 — Live hardening: turn boundaries, notice-proof reasoning, default-model compaction, mirror deploy
+
+Context: a day of live tests (`opencode run --standalone` and a private `opencode serve` with a copy of the config,
+never the owner's background service) exposed five defects that the unit tests could not see.
+1. OpenCode injects user-role messages mid-turn: a background shell exiting, a `continue` after a length cut,
+   "instructions changed". The plugin took "everything after the last user message" as the turn, so a continuation
+   after a notice got the start budget again (4096 instead of 2048).
+2. The same notices moved the Qwen template's `preserve_thinking=false` boundary, which keys on the last `role=user`.
+   Every notice stripped the turn's own reasoning and re-prefilled the turn from the prompt on: 12.4K tokens in a
+   short test, the whole turn in a long one.
+3. Deferred compaction never fired for a session on the configured default model. `session.get()` has no `model`
+   for such a session, so it stayed unmanaged. `model.list()` in 2.4 answers `{ location, data }`, so even a known
+   model got no limit.
+4. Compaction replaced the prefix with the summary, and the next prompt paid its whole prefill (13K tokens, ~25 s).
+5. `deploy --fresh` rewrote identical files, which fired the service's file watcher and its "instructions changed"
+   notice, which in turn cost the main slot's cache. `wakeupdas init` left Serena's `.serena/` untracked.
+
+Decision:
+- The prompt hook (and `session.execution.started`) owns the turn boundary: `TurnState.primaryRequests` counts
+  requests since the real prompt. Only the first one gets the start budget; a notice is a continuation.
+- The plugin owns past-turn reasoning. At a turn's first request it records the real prompt's index, strips
+  `reasoning_content`/`reasoning` from assistant messages before it, and sends `preserve_thinking=true`. The rendering
+  is byte-identical to the template's own stripping, but a notice cannot move the boundary. When the index is
+  unknown (plugin reloaded mid-turn) it falls back to `preserve_thinking=false`.
+- deferred-compaction learns the model from the `context` hook of every request and unwraps the `model.list()`
+  envelope (bare arrays still work).
+- adaptive-reasoning warms slot 0 again when `session.compaction.ended` fires.
+- `deploy --fresh` mirrors: it writes only files whose bytes differ, deletes managed files the repo no longer ships,
+  and prints `N files in sync (W written, U unchanged)`. `init` git-excludes `.agent/` and `.serena/`.
+- `wakeupdas up` rebuilds itself first when a CLI source in `tools/wakeupdas` (tests excluded) is newer than the
+  running binary. It builds to `<exe>.new`, renames it over the binary and re-executes with `WAKEUPDAS_REBUILT=1`, so
+  it can never loop. Without Go, or on a failed build, it carries on with the current binary. Together with the mirror
+  deploy, `up` always runs the repo's CLI and the repo's config, then starts the model.
+- Testing rule: never `opencode reload` or `service restart` against the owner's service. A reload interrupted a
+  pending `question` in a live session.
+
+Measured live (V100, 2026-12-21): budgets go start 4096 then step 2048 across a background-shell notice. The cache
+read climbs 12,258 → 15,838 → 15,998 across the notice; it used to fall back to ~11.8K. Compaction fires at the safe
+point (28,577 tokens against a 27,125 test threshold) on slot 0. After two compactions the model restates the turn-1
+requirements verbatim. Post-compaction uncached prefill drops from 13,170 to 1,351 tokens. A researcher subagent
+runs on slot 1 while the main session keeps slot 0.
+
+Risks: the warm-up goes through `session.generate`, which skips the `context` hook, so the checkpoint message that
+context-anchor rewrites is not warmed (~1.3K tokens in the test; more with a larger summary). A notice still costs
+one small re-prefill of its own text. The prompt index assumes the history is append-only within a turn; if
+OpenCode ever rewrites mid-turn history, the index check (`role === "user"` at that index) falls back to the template.

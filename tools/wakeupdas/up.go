@@ -47,6 +47,9 @@ argLoop:
 	if err != nil {
 		return err
 	}
+	if !printOnly {
+		selfUpdate(root) // re-execs into a fresh build when the repo's CLI sources changed
+	}
 	port := serverPort()
 
 	if printOnly {
@@ -61,19 +64,27 @@ argLoop:
 		return nil
 	}
 
-	// Every start reinstalls the OpenCode config from the repo: the managed files are deleted
-	// and copied fresh, so nothing stale (old opencode.json, backups, removed plugins) survives.
+	// Every start reinstalls the OpenCode config from the repo as an exact mirror: anything
+	// stale (old opencode.json, backups, removed plugins) is deleted and every shipped file
+	// is rewritten unless already identical, so a running OpenCode service only reloads when
+	// something really changed (see freshDeploy).
 	if !noDeploy {
 		cfg := opencodeConfigDir()
 		fmt.Println("OpenCode config: fresh install into", cfg)
-		n, err := freshDeploy(root, cfg, os.Getenv("OPENCODE_EXTRAS") == "1")
+		res, err := freshDeploy(root, cfg, os.Getenv("OPENCODE_EXTRAS") == "1")
 		if err != nil {
 			return fmt.Errorf("config deploy: %w", err)
 		}
 		if err := ensurePluginSDK(cfg); err != nil {
 			return err
 		}
-		fmt.Printf("  copied %d files (restart open OpenCode sessions to load them)\n", n)
+		fmt.Println("  " + res.summary())
+		if len(res.Changed) > 0 {
+			fmt.Println("  updated: " + strings.Join(res.Changed, ", "))
+		}
+		if res.Written > 0 || len(res.Removed) > 0 {
+			fmt.Println("  changed: the OpenCode background service reloads it; open sessions get the new rules on their next prompt")
+		}
 	}
 
 	// Fast path: already serving.

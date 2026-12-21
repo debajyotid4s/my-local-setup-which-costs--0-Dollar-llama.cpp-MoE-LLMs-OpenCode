@@ -106,6 +106,17 @@ download script, `opencode.json` limits, 3 MiB guard, docs. Not yet verified on 
 - [x] all shell scripts ported to `wakeupdas` and deleted; `go vet` + `go test ./...` ok; `up` argv byte-identical to the running server
 - [x] `wakeupdas deploy`: 18 files in sync, one `.bak` per changed file
 - [ ] 32K goal reminder observed in a live long session (unit-tested only)
-- [ ] agent uses `background: true` for a long command in a live session
+- [x] agent uses `background: true` for a long command in a live session (2026-12-21: started, curled, killed by PID; and sleep+write, then read on exit)
 - [ ] `/btw` during a busy main turn answers from slot 1 (`route generate …: slot 1` in the log)
 - [ ] `wakeupdas bench agents` rerun with the Go verifiers (t4 now accepts node's `ℹ pass` output)
+
+## Live hardening (2026-12-21, ADR-028)
+
+- [x] start budget once per prompt, step budget after a mid-turn notice (live: 4096 then 2048 ×5 across a background-shell exit)
+- [x] cache read stays monotonic across a notice (live: 12,258 → 15,838 → 15,998)
+- [x] researcher subagent on slot 1 while the main session keeps slot 0 (live)
+- [x] deferred compaction fires for a default-model session at the safe point, on slot 0 (live, private `opencode serve`, small test limit)
+- [x] turn-1 requirements restated verbatim after two compactions (live)
+- [x] warm-up after a turn and after compaction (live; the summary message itself is not warmed, see ADR-028)
+- [x] `deploy --fresh` idempotent (second run: 0 written), `init` excludes `.serena/` (unit tests)
+- [ ] the same at real scale: compaction at 229,376 tokens in a daily session

@@ -76,32 +76,43 @@ fetches `unsloth/Qwen4-35B-A3B-GGUF`, quant `UD-IQ4_XS`; override with `MODEL_RE
 
 ### What `up` does on every start
 
-1. **Fresh config.** It deletes `opencode.json`, `AGENTS.md`, `commands/`, `agents/`, `plugins/`, any stray
-   `opencode.jsonc` / `config.json` and every `*.bak*` in `~/.config/opencode`, then copies each file again from
-   `config/`. Nothing stale survives. It keeps `node_modules` and `package*.json` (the plugin SDK), `service.json`
-   (OpenCode's service password) and `cli.json` (your TUI preferences). Use `--no-deploy` to skip this step.
-2. **Checks and auto-fix.** Anything that already matches is left alone. A failing check runs the matching setup step.
-3. **Start.** It launches llama-server with the plan from `LLM_*` variables, restores slot 0, and stays attached,
+`up` always runs what the repo holds. After a `git pull` or a local edit, run `wakeupdas up` and nothing else.
+
+1. **Fresh CLI.** If any CLI source in `tools/wakeupdas` is newer than the running binary and `go` is installed, it
+   rebuilds itself in place and re-executes with the same arguments. Set `WAKEUPDAS_NO_REBUILD=1` to skip this.
+2. **Config mirror.** `~/.config/opencode` becomes an exact mirror of `config/`. Files whose bytes differ are
+   rewritten and listed (`updated: plugins/…`). Files the repo no longer ships, any stray `opencode.jsonc` /
+   `config.json` and every `*.bak*` are deleted. Identical files are left alone, so the OpenCode service reloads only
+   on a real change. It keeps `node_modules` and `package*.json` (the plugin SDK), `service.json` (OpenCode's service
+   password) and `cli.json` (your TUI preferences). Use `--no-deploy` to skip this step.
+3. **Checks and auto-fix.** Anything that already matches is left alone. A failing check runs the matching setup step.
+4. **Start.** It launches llama-server with the plan from `LLM_*` variables, restores slot 0, and stays attached,
    printing only warnings and errors. The full log goes to `~/llm-server.log`. If the server is already running, it
    attaches instead.
 
 `up --print` shows the launch plan and the exact argv without starting anything. Restart open OpenCode sessions after
 `up` so they load the fresh config. Stop with `wakeupdas stop`, not Ctrl+C.
 
+## Architecture
+
+<p align="center"><img src="docs/architecture.svg" alt="Architecture: OpenCode with the plugin stack talks HTTP+SSE to llama-server (slot 0 main, slot 1 side, unified KV pool) on a V100; wakeupdas deploys config and spawns the server" width="100%"></p>
+
 ## How a request flows
 
 ```
 OpenCode (TUI / CLI)
   ├─ prompt hook      classify FAST | L0 | L1 | L2  (effort:<tier> from /quick /think /deep wins)
-  ├─ context hook     task ledger, goal reminder, drop reasoning before the last user message
-  ├─ http.request     upgrade gates, thinking budget, slot pin (id_slot)
+  ├─ context hook     task ledger, goal reminder
+  ├─ http.request     upgrade gates, thinking budget, past-turn reasoning stripped, slot pin (id_slot)
   └─ http.response    tap the reasoning stream; the loop guard cuts repeated reasoning
         │
         ▼
 llama-server :8080/v1   slot 0 = main session · slot 1 = subagents, titles, /btw
 ```
 
-Tool calls never re-classify the prompt; they only feed the gates. Upgrades are one-way within a turn. Explicit
+Tool calls never re-classify the prompt; they only feed the gates. A turn starts at a real prompt: the notices
+OpenCode injects mid-turn (a background shell exiting, a `continue` after a length cut) neither restart the budget
+nor strip the turn's own reasoning, so the cached prefix survives them (ADR-028). Upgrades are one-way within a turn. Explicit
 `reasoning_effort`, `thinking_budget_tokens` or `enable_thinking` from a user variant pass through untouched. Decisions
 are logged to `~/.local/share/opencode/adaptive-reasoning.log`. Full design: [`docs/spec.md`](docs/spec.md) and
 [`docs/architecture.md`](docs/architecture.md).
@@ -128,8 +139,8 @@ capped server-side by `LLM_REASONING_BUDGET=2048`.
   compaction summary carries the ledger and keeps facts, paths, numbers and decisions exact.
 - **Goal reminder.** It is re-injected near the end of the context every 32K tokens, where a long-context model
   attends best.
-- **Prompt cache.** An idle warm-up after each turn keeps the next turn's prefix cached (measured 0.34 s to first
-  token).
+- **Prompt cache.** An idle warm-up after each turn, and again after each compaction, keeps the next turn's prefix
+  cached (measured 0.34 s to first token).
 
 | File | Scope | Rule |
 |---|---|---|
@@ -279,6 +290,7 @@ tells you which layer fails.
 | New config not picked up | Restart the OpenCode session; `wakeupdas check` must show config in sync |
 | `opencode mcp list` says "No MCP servers configured" | The first call starts the background service; run it again |
 | No policy log lines | Check `~/.local/share/opencode/adaptive-reasoning.log`; restart OpenCode |
+| Compaction never fires | The service log must show `[deferred-compaction] requested compaction`; `wakeupdas check` must show config in sync (fixed for default-model sessions in ADR-028) |
 
 ## Development
 

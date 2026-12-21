@@ -32,6 +32,17 @@ or a previous turn that ended in an error. L2 requires an explicit max cue ("ult
 Every character cap sits above what the tier's start budget can produce; a test enforces the
 order (L0 < L1 < L2 for start and step, start > step, cap >= 3 × start).
 
+## Turn boundary and past-turn reasoning (ADR-028)
+
+A turn starts at a real prompt (the prompt hook, or `session.execution.started`), not at the last
+`role=user` message: OpenCode injects user-role notices mid-turn (a background shell exiting, a
+`continue` after a length cut). The first primary request of a turn gets the start budget; every
+later one gets the step budget. At that first request the plugin records the prompt's index, strips
+`reasoning_content` / `reasoning` from the assistant messages before it, and sends
+`preserve_thinking=true`. The rendering equals the template's own stripping, but a notice cannot move
+the boundary and throw away slot 0's cache. With the index unknown (plugin reloaded mid-turn) it falls
+back to `preserve_thinking=false`.
+
 ## Mid-turn upgrade gates
 
 Depth is observed at runtime, never guessed from the prompt. Both gates are zero-inference, look only

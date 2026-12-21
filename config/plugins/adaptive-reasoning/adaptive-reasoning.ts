@@ -139,10 +139,32 @@ export interface RuntimeContext {
   }
 }
 
+function lastUserIndex(messages: readonly unknown[]): number | undefined {
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    const message = messages[i]
+    if (isRecord(message) && message.role === "user") return i
+  }
+  return undefined
+}
+
 interface TurnState {
   failures: number
   successes: number
   failureEscalated: boolean
+  /**
+   * Primary requests sent since the last real user prompt; undefined when unknown (plugin
+   * reloaded mid-turn), and then the message list decides. Counted here, not derived from
+   * the messages, because OpenCode injects user-role notices mid-turn (a background shell
+   * exiting, changed instructions): "everything after the last user message" then restarted
+   * the turn and handed a continuation the start budget.
+   */
+  primaryRequests?: number
+  /**
+   * Index of the turn's real prompt in the request's message list, taken at the turn's
+   * first request. Reasoning before it is past-turn reasoning; reasoning after it stays,
+   * even across a user-role notice (see scrubPastThinking).
+   */
+  promptIndex?: number
 }
 
 interface RequestState {
@@ -227,10 +249,29 @@ export const definition = {
     const preserveThinking = process.env.ADAPTIVE_REASONING_PRESERVE_THINKING === "1"
     // Thinking-poisoning guard (ADR-026). Applied to every request kind so primary,
     // compaction and /btw render the same prefix and share slot 0's KV cache.
-    const scrubPastThinking = (body: Record<string, unknown>): boolean => {
+    //
+    // With preserve_thinking=false the Qwen template drops reasoning before the LAST
+    // role=user message, and OpenCode injects user-role notices mid-turn (a background
+    // shell exiting, a continue after a length cut). Each notice then rewrote every
+    // earlier step of the turn and threw away slot 0's cache back to the prompt: a
+    // 12.4K re-prefill in a short live test, the whole turn in a long one. When the
+    // turn's real prompt index is known the plugin strips past-turn reasoning itself
+    // and sends preserve_thinking=true, so a notice cannot move the boundary.
+    const scrubPastThinking = (body: Record<string, unknown>, promptIndex?: number): boolean => {
       if (preserveThinking) return false
       const template = isRecord(body.chat_template_kwargs) ? body.chat_template_kwargs : {}
       if (typeof template.preserve_thinking === "boolean") return false
+      const messages = Array.isArray(body.messages) ? body.messages : []
+      const anchor = promptIndex === undefined ? undefined : messages[promptIndex]
+      if (isRecord(anchor) && anchor.role === "user") {
+        for (const message of messages.slice(0, promptIndex)) {
+          if (!isRecord(message) || message.role !== "assistant") continue
+          delete message.reasoning_content
+          delete message.reasoning
+        }
+        body.chat_template_kwargs = { ...template, preserve_thinking: true }
+        return true
+      }
       body.chat_template_kwargs = { ...template, preserve_thinking: false }
       return true
     }
@@ -359,7 +400,7 @@ export const definition = {
       failedTurns.delete(event.sessionID)
       policies.set(event.sessionID, policy)
       baseTiers.set(event.sessionID, policy)
-      turnStates.set(event.sessionID, { failures: 0, successes: 0, failureEscalated: false })
+      turnStates.set(event.sessionID, { failures: 0, successes: 0, failureEscalated: false, primaryRequests: 0 })
       const setting = policy.reasoningEffortNone
         ? "effort=none"
         : `start=${policy.startBudgetTokens} step=${policy.stepBudgetTokens}`
@@ -466,6 +507,9 @@ export const definition = {
           try {
             const body = JSON.parse(raw) as Record<string, unknown>
             const scrubbed = scrubPastThinking(body)
+            // The summary is a new prefix: warm it once compaction ends, so the next
+            // prompt does not pay its prefill (13K tokens, ~25 s, in the live test).
+            if (warming && (!route || route.slot === 0)) warmCandidates.add(event.sessionID)
             if (route || scrubbed) pinOnly(event, body, route ?? { slot: -1, lane: "side", reason: "unpinned" })
           } catch {
             log(`could not pin compaction request for ${event.sessionID}`)
@@ -483,9 +527,12 @@ export const definition = {
 
         let policy = policies.get(event.sessionID) ?? policyForMode(defaultMode)
         const messages = Array.isArray(body.messages) ? body.messages : []
-        // The first request of a turn gets the start budget; once a tool result is
-        // present the turn is a continuation and gets the smaller step budget.
-        const firstRequest = !hasToolResultInTurn(messages)
+        // The first request after a user prompt gets the start budget; every later request
+        // of the turn is a continuation and gets the smaller step budget.
+        const turn = turnStateFor(event.sessionID)
+        const firstRequest = (turn.primaryRequests ?? 0) === 0 && !hasToolResultInTurn(messages)
+        turn.primaryRequests = (turn.primaryRequests ?? (firstRequest ? 0 : 1)) + 1
+        if (firstRequest) turn.promptIndex = lastUserIndex(messages)
 
         // A user/agent variant that names its own thinking settings wins. The
         // plugin only supplies defaults; it never overrides an explicit choice.
@@ -496,7 +543,7 @@ export const definition = {
           // Gate 1 only: a correctly classified FAST turn never produces a tool
           // result, so one appearing means the classification was wrong. Depth is
           // NOT escalated by round count (ADR-023); the runtime failure gate does it.
-          if (policy.mode === "FAST" && hasToolResultInTurn(messages)) {
+          if (policy.mode === "FAST" && (!firstRequest || hasToolResultInTurn(messages))) {
             policy = policyForMode("L0")
             policies.set(event.sessionID, policy)
             log(`upgrade FAST -> L0 for ${event.sessionID}: tool result detected`)
@@ -531,7 +578,7 @@ export const definition = {
         }
 
         if (route && body.id_slot === undefined) body.id_slot = route.slot
-        scrubPastThinking(body)
+        scrubPastThinking(body, turn.promptIndex)
         if (warming && (!route || route.slot === 0)) warmCandidates.add(event.sessionID)
 
         const headers = new Headers(event.request.headers)
@@ -639,11 +686,17 @@ export const definition = {
               failedTurns.delete(sessionID)
               scheduleWarm(sessionID)
               break
+            case "session.compaction.ended":
+              scheduleWarm(sessionID)
+              break
             case "session.execution.started":
               cancelWarm(sessionID)
               guardFor(toolGuards, sessionID, toolRepeat).reset()
               guardFor(failureGuards, sessionID, 2).reset()
-              turnStates.set(sessionID, { failures: 0, successes: 0, failureEscalated: false })
+              // A new execution is a new turn: a user prompt, or a <background-result>
+              // waking an idle session. Notices injected while a turn runs (a background
+              // shell exiting) do not start an execution and stay continuations.
+              turnStates.set(sessionID, { failures: 0, successes: 0, failureEscalated: false, primaryRequests: 0 })
               break
             case "session.tool.input.started":
               if (typeof data.id === "string" && typeof data.name === "string") {

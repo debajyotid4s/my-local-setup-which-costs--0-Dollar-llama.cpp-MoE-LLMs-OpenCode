@@ -123,9 +123,12 @@ test("context anchor: ledger persisted, checkpoint anchored, compaction rules at
   const { join } = await import("node:path")
   const dir = mkdtempSync(join(tmpdir(), "anchor-"))
   process.env.CONTEXT_ANCHOR_DIR = dir
+  // The anchor's registration (scoped) is the one under test; the model probe is unscoped.
   const hooks = new Map<string, { cb: (e: any) => any; options?: any }>()
   const h = harness()
-  h.ctx.session.hook = async (name: string, cb: any, options?: any) => void hooks.set(name, { cb, options })
+  h.ctx.session.hook = async (name: string, cb: any, options?: any) => {
+    if (options || !hooks.has(name)) hooks.set(name, { cb, options })
+  }
   const cleanup = await start(h)
   t.after(async () => {
     h.stop()
@@ -153,4 +156,27 @@ test("context anchor: ledger persisted, checkpoint anchored, compaction rules at
   hooks.get("compaction")!.cb(compaction)
   assert.equal(compaction.messages.at(-1).role, "system")
   assert.match(compaction.messages.at(-1).content[0].text, /only when a tool result/)
+})
+
+test("a session on the default model (no session.model) is managed from the request hook", async (t) => {
+  const h = harness()
+  h.ctx.session.get = async () => ({})
+  // The live 2.4 shape: an envelope, not a bare array.
+  const list = h.ctx.model.list
+  h.ctx.model.list = async () => ({ location: { directory: "/p" }, data: await list() })
+  const hooks: Array<{ name: string; cb: (e: any) => any; options?: any }> = []
+  h.ctx.session.hook = async (name: string, cb: any, options?: any) => void hooks.push({ name, cb, options })
+  process.env.CONTEXT_ANCHOR = "0"
+  const cleanup = await start(h)
+  t.after(async () => { h.stop(); await cleanup?.(); delete process.env.CONTEXT_ANCHOR })
+  h.send("session.execution.started", { sessionID: "ses_d" })
+  await h.wait(50)
+  for (const hook of hooks.filter((x) => x.name === "context" && !x.options)) {
+    hook.cb({ sessionID: "ses_d", model: { providerID: "v100", id: "m" }, messages: [] })
+  }
+  await h.wait(50)
+  h.send("session.step.ended", { sessionID: "ses_d", tokens: { input: 17, output: 2, cache: { read: 881 } }, finish: "stop" })
+  h.send("session.execution.succeeded", { sessionID: "ses_d" })
+  await h.wait()
+  assert.deepEqual(h.compactions, ["ses_d"])
 })

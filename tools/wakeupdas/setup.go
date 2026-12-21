@@ -381,21 +381,67 @@ func deployPairs(root, cfg string, extras bool) [][2]string {
 // preferences) belong to OpenCode or the user and are kept.
 var managedConfig = []string{"opencode.json", "opencode.jsonc", "config.json", "AGENTS.md", "commands", "agents", "plugins"}
 
+// deployResult reports what a fresh deploy changed in the config dir.
+type deployResult struct {
+	Written   int      // files created or rewritten because their bytes differed
+	Unchanged int      // files already byte-identical to the repo (left untouched)
+	Removed   []string // stale entries deleted (relative to cfg)
+	Changed   []string // the written files (relative to cfg)
+}
+
 // wipeManagedConfig removes managedConfig entries and *.bak* files directly under cfg.
 func wipeManagedConfig(cfg string) ([]string, error) {
 	if filepath.Base(cfg) != "opencode" {
 		return nil, fmt.Errorf("refusing to wipe %s: not an opencode config dir", cfg)
 	}
+	return pruneManagedConfig(cfg, nil)
+}
+
+// pruneManagedConfig deletes every file under the managed entries that is not in keep
+// (absolute paths), then empty directories, then *.bak* files directly under cfg.
+func pruneManagedConfig(cfg string, keep map[string]bool) ([]string, error) {
 	var removed []string
 	for _, name := range managedConfig {
-		p := filepath.Join(cfg, name)
-		if _, err := os.Lstat(p); err != nil {
+		top := filepath.Join(cfg, name)
+		info, err := os.Lstat(top)
+		if err != nil {
 			continue
 		}
-		if err := os.RemoveAll(p); err != nil {
+		if !info.IsDir() || keep == nil {
+			if keep[top] {
+				continue
+			}
+			if err := os.RemoveAll(top); err != nil {
+				return removed, err
+			}
+			removed = append(removed, name)
+			continue
+		}
+		var dirs []string
+		err = filepath.WalkDir(top, func(p string, d os.DirEntry, werr error) error {
+			if werr != nil {
+				return werr
+			}
+			if d.IsDir() {
+				dirs = append(dirs, p)
+				return nil
+			}
+			if keep[p] {
+				return nil
+			}
+			rel, _ := filepath.Rel(cfg, p)
+			removed = append(removed, rel)
+			return os.Remove(p)
+		})
+		if err != nil {
 			return removed, err
 		}
-		removed = append(removed, name)
+		for i := len(dirs) - 1; i >= 0; i-- { // deepest first; Remove fails on non-empty dirs
+			if os.Remove(dirs[i]) == nil {
+				rel, _ := filepath.Rel(cfg, dirs[i])
+				removed = append(removed, rel+"/")
+			}
+		}
 	}
 	baks, _ := filepath.Glob(filepath.Join(cfg, "*.bak*"))
 	for _, b := range baks {
@@ -407,28 +453,59 @@ func wipeManagedConfig(cfg string) ([]string, error) {
 	return removed, nil
 }
 
-// freshDeploy wipes the managed config and copies every file again, without backups.
-func freshDeploy(root, cfg string, extras bool) (int, error) {
+// freshDeploy makes the managed part of cfg an exact mirror of the repo, without backups:
+// anything the repo does not ship (old files, removed plugins, backups, opencode.jsonc) is
+// deleted, and every shipped file is written unless it is already byte-identical. The end
+// state equals delete-and-copy, but identical files are not touched: the background
+// `opencode serve --service` watches these files, and rewriting them makes it reload
+// instructions into live sessions (which also invalidates slot 0's prompt cache).
+func freshDeploy(root, cfg string, extras bool) (deployResult, error) {
+	var res deployResult
 	if err := validateRepoConfig(root); err != nil {
-		return 0, err
+		return res, err
 	}
-	removed, err := wipeManagedConfig(cfg)
-	if err != nil {
-		return 0, err
-	}
-	if len(removed) > 0 {
-		fmt.Printf("  removed from %s: %s\n", cfg, strings.Join(removed, ", "))
+	if filepath.Base(cfg) != "opencode" {
+		return res, fmt.Errorf("refusing to deploy into %s: not an opencode config dir", cfg)
 	}
 	pairs := deployPairs(root, cfg, extras)
+	keep := make(map[string]bool, len(pairs))
 	for _, p := range pairs {
-		if err := os.MkdirAll(filepath.Dir(p[1]), 0o755); err != nil {
-			return 0, err
+		keep[p[1]] = true
+	}
+	removed, err := pruneManagedConfig(cfg, keep)
+	res.Removed = removed
+	if err != nil {
+		return res, err
+	}
+	for _, p := range pairs {
+		want, err := os.ReadFile(p[0])
+		if err != nil {
+			return res, fmt.Errorf("read %s: %w", p[0], err)
+		}
+		if have, err := os.ReadFile(p[1]); err == nil && bytes.Equal(have, want) {
+			if info, err := os.Stat(p[1]); err == nil && info.Mode().Perm() != 0o644 {
+				_ = os.Chmod(p[1], 0o644)
+			}
+			res.Unchanged++
+			continue
 		}
 		if err := copyFileMode(p[0], p[1], 0o644); err != nil {
-			return 0, fmt.Errorf("copy %s: %w", p[0], err)
+			return res, fmt.Errorf("copy %s: %w", p[0], err)
 		}
+		res.Written++
+		rel, _ := filepath.Rel(cfg, p[1])
+		res.Changed = append(res.Changed, rel)
 	}
-	return len(pairs), nil
+	return res, nil
+}
+
+// summary is the one-line report `up` and `deploy --fresh` print.
+func (r deployResult) summary() string {
+	s := fmt.Sprintf("%d files in sync (%d written, %d unchanged)", r.Written+r.Unchanged, r.Written, r.Unchanged)
+	if len(r.Removed) > 0 {
+		s += fmt.Sprintf("; removed %d stale: %s", len(r.Removed), strings.Join(r.Removed, ", "))
+	}
+	return s
 }
 
 func validateRepoConfig(root string) error {
@@ -485,11 +562,11 @@ func cmdDeploy(args []string) error {
 	extras := os.Getenv("OPENCODE_EXTRAS") == "1"
 	if fresh {
 		fmt.Println("Fresh install of OpenCode files into", cfg)
-		n, err := freshDeploy(root, cfg, extras)
+		res, err := freshDeploy(root, cfg, extras)
 		if err != nil {
 			return err
 		}
-		fmt.Printf("  copied %d files\n", n)
+		fmt.Println("  " + res.summary())
 	} else {
 		if err := validateRepoConfig(root); err != nil {
 			return err
@@ -577,31 +654,47 @@ func initProject(tpl, project string) error {
 	if err := place(".opencode/agents/reviewer.md", "reviewer.md", "created .opencode/agents/reviewer.md", "kept existing reviewer agent"); err != nil {
 		return err
 	}
-	// Keep the agent's memory files out of git without touching tracked files.
+	// Keep the agent's memory files (.agent/) and Serena's per-project index (.serena/,
+	// created by the serena MCP server on first use) out of git without touching tracked files.
 	if fileExistsDir(filepath.Join(project, ".git")) {
-		excl := filepath.Join(project, ".git", "info", "exclude")
-		_ = os.MkdirAll(filepath.Dir(excl), 0o755)
-		cur, _ := os.ReadFile(excl)
-		has := false
-		for _, l := range strings.Split(string(cur), "\n") {
-			if l == ".agent/" {
-				has = true
-			}
-		}
-		if !has {
-			f, err := os.OpenFile(excl, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-			if err != nil {
-				return err
-			}
-			if len(cur) > 0 && !bytes.HasSuffix(cur, []byte("\n")) {
-				f.WriteString("\n")
-			}
-			f.WriteString(".agent/\n")
-			f.Close()
-			fmt.Println("added .agent/ to .git/info/exclude")
+		if err := gitExclude(project, ".agent/", ".serena/"); err != nil {
+			return err
 		}
 	}
 	fmt.Printf("\nProject ready: %s\nStart the model server (wakeupdas up), then run 'opencode' inside the project.\n", project)
+	return nil
+}
+
+// gitExclude appends each pattern missing from <project>/.git/info/exclude.
+func gitExclude(project string, patterns ...string) error {
+	excl := filepath.Join(project, ".git", "info", "exclude")
+	if err := os.MkdirAll(filepath.Dir(excl), 0o755); err != nil {
+		return err
+	}
+	cur, _ := os.ReadFile(excl)
+	have := map[string]bool{}
+	for _, l := range strings.Split(string(cur), "\n") {
+		have[strings.TrimSpace(l)] = true
+	}
+	var add []string
+	for _, p := range patterns {
+		if !have[p] {
+			add = append(add, p)
+		}
+	}
+	if len(add) == 0 {
+		return nil
+	}
+	f, err := os.OpenFile(excl, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if len(cur) > 0 && !bytes.HasSuffix(cur, []byte("\n")) {
+		f.WriteString("\n")
+	}
+	f.WriteString(strings.Join(add, "\n") + "\n")
+	fmt.Printf("added %s to .git/info/exclude\n", strings.Join(add, " "))
 	return nil
 }
 

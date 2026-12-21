@@ -41,6 +41,7 @@ interface SessionRef {
 interface ModelRef {
   providerID: string
   id: string
+  modelID?: string
   limit?: { context?: number }
 }
 
@@ -72,7 +73,8 @@ export interface PluginContext {
     hook?: Hook
   }
   model: {
-    list(): Promise<readonly ModelRef[]>
+    /** OpenCode 2.4 answers `{ location, data: Model.Info[] }`; older builds a bare array. */
+    list(): Promise<readonly ModelRef[] | { data?: readonly ModelRef[] }>
   }
   event: {
     subscribe(options: { signal: AbortSignal }): AsyncIterable<EventLike>
@@ -160,21 +162,24 @@ export const definition = {
     let pumping = false
     let stopped = false
 
-    const limitFor = async (sessionID: string): Promise<void> => {
-      const record = scheduler.get(sessionID)
-      if (!record || record.limit) return
+    // The model comes from the request itself (context hook) when it is known: a
+    // session on the configured default model has no `model` of its own, and before
+    // this it stayed unmanaged with no limit, so it was never compacted (found live).
+    const limitFor = async (sessionID: string, requestModel?: { providerID: string; id: string }): Promise<void> => {
+      const record = requestModel ? scheduler.ensure(sessionID) : scheduler.get(sessionID)
+      if (!record || (record.limit && !requestModel)) return
       try {
-        const session = await ctx.session.get({ sessionID })
-        const model = session?.model
+        const model = requestModel ?? (await ctx.session.get({ sessionID }))?.model
         if (!model) return
         scheduler.setManaged(sessionID, manages(model.providerID))
         if (!manages(model.providerID)) return
         const key = `${model.providerID}/${model.id}`
         let limit = limits.get(key)
         if (!limit) {
-          const models = await ctx.model.list()
+          const listed = await ctx.model.list()
+          const models = Array.isArray(listed) ? listed : ((listed as { data?: readonly ModelRef[] })?.data ?? [])
           const found = models.find(
-            (m) => m.providerID === model.providerID && m.id === model.id,
+            (m) => m.providerID === model.providerID && (m.id === model.id || m.modelID === model.id),
           )
           const context = found?.limit?.context
           if (context) {
@@ -261,6 +266,11 @@ export const definition = {
       }
     })()
 
+    if (ctx.session.hook) {
+      await ctx.session.hook("context", (event) => {
+        if (event?.sessionID && event.model) void limitFor(event.sessionID, event.model)
+      })
+    }
     if (process.env.CONTEXT_ANCHOR !== "0" && ctx.session.hook) await installAnchor(ctx.session.hook, providerID)
 
     const timer = setInterval(() => void pump(), pollMs)

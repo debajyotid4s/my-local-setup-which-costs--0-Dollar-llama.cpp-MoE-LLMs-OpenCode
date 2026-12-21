@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // fakeHelp advertises every option the launcher may use, the way llama-server --help prints them.
@@ -324,12 +325,12 @@ func TestFreshDeployWipesOnlyManaged(t *testing.T) {
 	mk(filepath.Join(cfg, "package.json"), "{}")
 	mk(filepath.Join(cfg, "node_modules", "@opencode", "plugin", "package.json"), "{}")
 
-	n, err := freshDeploy(root, cfg, false)
+	res, err := freshDeploy(root, cfg, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if n != 4 {
-		t.Fatalf("copied %d files, want 4", n)
+	if res.Written != 4 || res.Unchanged != 0 {
+		t.Fatalf("written=%d unchanged=%d, want 4/0", res.Written, res.Unchanged)
 	}
 	for _, gone := range []string{"opencode.json.bak", "opencode.jsonc", "commands/gone.md", "plugins/old-plugin", "plugins/adaptive-reasoning/a.test.ts"} {
 		if _, err := os.Stat(filepath.Join(cfg, gone)); err == nil {
@@ -349,8 +350,72 @@ func TestFreshDeployWipesOnlyManaged(t *testing.T) {
 	}
 }
 
+// A second deploy with nothing changed must not touch a single file: the OpenCode service
+// watches them, and any rewrite injects "instructions changed" into live sessions.
+func TestFreshDeployIsIdempotent(t *testing.T) {
+	root := t.TempDir()
+	cfg := filepath.Join(t.TempDir(), "opencode")
+	for p, s := range map[string]string{
+		"config/opencode.json":                       `{"a":1}`,
+		"config/AGENTS.global.md":                    "rules",
+		"config/commands/plan.md":                    "plan",
+		"config/plugins/adaptive-reasoning/index.ts": "x",
+	} {
+		full := filepath.Join(root, p)
+		_ = os.MkdirAll(filepath.Dir(full), 0o755)
+		if err := os.WriteFile(full, []byte(s), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := freshDeploy(root, cfg, false); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-time.Hour)
+	agents := filepath.Join(cfg, "AGENTS.md")
+	if err := os.Chtimes(agents, old, old); err != nil {
+		t.Fatal(err)
+	}
+	stray := filepath.Join(cfg, "commands", "stray.md")
+	if err := os.WriteFile(stray, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res, err := freshDeploy(root, cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Written != 0 || res.Unchanged != 4 {
+		t.Fatalf("second deploy written=%d unchanged=%d, want 0/4", res.Written, res.Unchanged)
+	}
+	if len(res.Removed) != 1 || res.Removed[0] != filepath.Join("commands", "stray.md") {
+		t.Fatalf("removed = %v, want [commands/stray.md]", res.Removed)
+	}
+	if info, _ := os.Stat(agents); !info.ModTime().Equal(old) {
+		t.Errorf("AGENTS.md was rewritten although identical")
+	}
+	if _, err := freshDeploy(root, filepath.Join(t.TempDir(), "notopencode"), false); err == nil {
+		t.Error("expected refusal for a dir not named opencode")
+	}
+}
+
 func TestWipeRefusesNonOpencodeDir(t *testing.T) {
 	if _, err := wipeManagedConfig(t.TempDir()); err == nil {
 		t.Fatal("expected refusal for a dir not named opencode")
+	}
+}
+
+func TestGitExcludeAppendsOnlyMissing(t *testing.T) {
+	project := t.TempDir()
+	excl := filepath.Join(project, ".git", "info", "exclude")
+	_ = os.MkdirAll(filepath.Dir(excl), 0o755)
+	if err := os.WriteFile(excl, []byte("# comment\n.agent/"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := gitExclude(project, ".agent/", ".serena/"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if b, _ := os.ReadFile(excl); string(b) != "# comment\n.agent/\n.serena/\n" {
+		t.Fatalf("exclude = %q", b)
 	}
 }
