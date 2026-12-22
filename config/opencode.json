@@ -420,6 +420,7 @@
           "--open-web-dashboard",
           "False"
         ],
+        "protocol": "legacy",
         "timeout": {
           "startup": 300000,
           "execution": 300000

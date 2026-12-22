@@ -312,7 +312,7 @@ Do not give the agent access to the Docker socket. Do not mount the host filesys
 - `--no-context-shift`: required. Deferred-compaction depends on the server erroring at the context limit, not silently truncating history. Any build at or above commit 77e2db8 has this flag.
 - `--jinja`: required for the Qwen4 chat template.
 - `--reasoning on/off`: set by the launcher per `LLM_THINKING`. Do not set `--reasoning-budget` at the CLI — it overrides per-request `thinking_budget_tokens` and disables the adaptive reasoning controller.
-- `--parallel 2 --kv-unified --no-cache-idle-slots --kv-unified-per-slot $LLM_CTX`, pool `LLM_CTX + LLM_SIDE_CTX` (ADR-025): slot 0 is the main session, side lanes 1..N-1 take subagents, titles and `generate` calls (pinned by the adaptive-reasoning slot router) and `deliberate` (ADR-013). `LLM_PARALLEL=1` restores one slot; `deliberate` then refuses. `--slot-save-path` lets `wakeupdas stop`/`wakeupdas up` save and restore slot 0.
+- `--parallel 2 --kv-unified --no-cache-idle-slots --kv-unified-per-slot $LLM_CTX`, pool `LLM_CTX + LLM_SIDE_CTX` (ADR-025): slot 0 is the main session, side lanes 1..N-1 take root sessions of other projects (ADR-030), subagents, titles and `generate` calls (pinned by the adaptive-reasoning slot router) and `deliberate` (ADR-013). `LLM_PARALLEL=1` restores one slot; `deliberate` then refuses. `--slot-save-path` lets `wakeupdas stop`/`wakeupdas up` save and restore slot 0.
 - Sampling defaults are mode-dependent (Qwen3 model card):
   - Thinking on: `temp=0.6  top_p=0.95  top_k=20  min_p=0.0`
   - Thinking off: `temp=0.7  top_p=0.8   top_k=20  min_p=0.0`

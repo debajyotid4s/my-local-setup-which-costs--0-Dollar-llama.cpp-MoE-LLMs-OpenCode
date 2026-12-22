@@ -46,11 +46,18 @@
 //   ADAPTIVE_REASONING_BTW_BUDGET      thinking budget for /btw side questions (default 1024)
 //   ADAPTIVE_REASONING_SLOT_ROUTING=0  do not pin requests to llama.cpp slots (default: on;
 //                                     a no-op when the server has one slot, see slot-router.ts)
+//   ADAPTIVE_REASONING_RESUME_CLOSED=1  let OpenCode auto-resume sessions of projects that are
+//                                     not open (default: they are stopped, see resume-guard.ts)
+//   ADAPTIVE_REASONING_POOL_TOKENS    unified KV pool, LLM_CTX + LLM_SIDE_CTX (default: 393216).
+//                                     Two root sessions share the pool only while both fit.
 //   ADAPTIVE_REASONING_ABORT_RESTART_CMD  optional shell command run when the slot is still
 //                                     busy after the grace period AND the server has a
 //                                     single slot (for example: wakeupdas stop && wakeupdas up).
 //                                     Unset by default: the controller only logs.
-import { appendFileSync, mkdirSync } from "node:fs"
+import { appendFileSync, mkdirSync, realpathSync } from "node:fs"
+import { scanPresence } from "./project-presence.ts"
+import { isUnattendedResume, promptedSessions } from "./resume-guard.ts"
+import { DEFAULT_POOL_TOKENS, sharedRootLanes } from "./root-lanes.ts"
 import { fetchSlotBusy, fetchTotalSlots, SlotRouter, type SlotDecision } from "./slot-router.ts"
 import { dirname } from "node:path"
 import { exec } from "node:child_process"
@@ -110,6 +117,8 @@ export interface HttpResponseEvent {
 }
 
 export interface RuntimeContext {
+  /** Test seam: which projects are open (default: scan /proc). */
+  presence?: () => Promise<import("./project-presence.ts").Presence>
   location?: { directory?: string }
   session: {
     hook(name: "prompt", callback: (event: PromptEvent) => void | Promise<void>): Promise<Registration>
@@ -129,6 +138,8 @@ export interface RuntimeContext {
       options?: { providerID?: string },
     ): Promise<Registration>
     synthetic(input: { sessionID: string; text: string }): Promise<unknown>
+    /** Stop a session, like Esc. Optional so tests can omit it. */
+    interrupt?(input: { sessionID: string }): Promise<unknown>
     /** One-off request over the session's history; not stored. Optional for tests. */
     generate?(input: { sessionID: string; prompt: string }): Promise<unknown>
     /** Session lookup; parentID marks a subagent session. Optional so tests can omit it. */
@@ -322,17 +333,26 @@ export const definition = {
     }
     const slotRouting = process.env.ADAPTIVE_REASONING_SLOT_ROUTING !== "0"
     let routeAuth: Record<string, string> = {}
+    const poolRaw = Number(process.env.ADAPTIVE_REASONING_POOL_TOKENS)
+    const project = realPath(ctx.location?.directory ?? "")
     const router = new SlotRouter({
+      lanes: sharedRootLanes(),
+      presence: ctx.presence ?? scanPresence,
+      poolTokens: Number.isFinite(poolRaw) && poolRaw > 0 ? poolRaw : DEFAULT_POOL_TOKENS,
       totalSlots: (origin) => fetchTotalSlots(origin, routeAuth),
       slotBusy: (origin, slot) => fetchSlotBusy(origin, slot, routeAuth),
       parentOf: async (sessionID) => (ctx.session.get ? (await ctx.session.get({ sessionID }))?.parentID : undefined),
     })
+    const prompted = promptedSessions()
+    const guardResume = process.env.ADAPTIVE_REASONING_RESUME_CLOSED !== "1"
     const loggedRoutes = new Map<string, string>()
     const routeFor = async (event: HttpRequestEvent): Promise<SlotDecision | undefined> => {
       if (!slotRouting) return undefined
       routeAuth = authHeaders(event.request.headers)
+      // ~3.5 bytes per token: slightly high on purpose, the pool must not overflow.
+      const bytes = await event.request.clone().text().then((t) => t.length, () => 0)
       const decision = await router
-        .route({ origin: new URL(event.request.url).origin, sessionID: event.sessionID, kind: event.kind })
+        .route({ origin: new URL(event.request.url).origin, sessionID: event.sessionID, kind: event.kind, project, tokens: Math.ceil(bytes / 3.5) })
         .catch(() => undefined)
       const key = `${event.sessionID}:${event.kind}`
       const label = decision ? `slot ${decision.slot} (${decision.reason})` : "unpinned"
@@ -390,8 +410,9 @@ export const definition = {
       state.successes = 0
     }
 
-    await ctx.session.hook("prompt", (event) => {
+    await ctx.session.hook("prompt", async (event) => {
       if (!event?.sessionID) return
+      prompted.add(event.sessionID)
       // Every user prompt is classified afresh. The gates only ratchet upward INSIDE
       // a turn; carrying DEEP across prompts made one hard task poison the session.
       const policy = classifyTask(event.prompt?.text ?? "", {
@@ -405,6 +426,7 @@ export const definition = {
         ? "effort=none"
         : `start=${policy.startBudgetTokens} step=${policy.stepBudgetTokens}`
       log(`policy ${policy.mode} for ${event.sessionID}: ${policy.reason} (${setting})`)
+      if (slotRouting) await router.touch(event.sessionID, project).catch(() => {})
     })
 
     await ctx.session.hook(
@@ -430,6 +452,15 @@ export const definition = {
         // carries the whole history and can be just as oversized as a primary
         // one. The reasoning policy below applies to primary only.
         const isPrimary = event.kind === "primary"
+        if (isPrimary && guardResume && ctx.session.interrupt && !prompted.has(event.sessionID)) {
+          const [child, presence] = await Promise.all([router.isChild(event.sessionID), router.presence()])
+          if (isUnattendedResume({ prompted: false, child, project, presence })) {
+            log(`stopped ${event.sessionID}: resumed by itself, but ${project} is not open`)
+            // Not awaited: the interrupt waits for this very step to end.
+            void ctx.session.interrupt({ sessionID: event.sessionID }).catch(() => {})
+            throw new Error("Paused: this project is not open. Send a prompt to continue.")
+          }
+        }
         const route = await routeFor(event)
         if (!isPrimary && event.kind !== "compaction") {
           // Title / generate: only the slot pin. They never get a reasoning policy,
@@ -652,6 +683,8 @@ export const definition = {
             "session.execution.started",
             "session.execution.succeeded",
             "session.execution.failed",
+            "session.execution.interrupted",
+            "session.compaction.ended",
             "session.step.failed",
             "session.tool.input.started",
             "session.tool.called",
@@ -665,6 +698,10 @@ export const definition = {
           const data = event.data ?? {}
           const sessionID = typeof data.sessionID === "string" ? data.sessionID : ""
           if (!sessionID) continue
+
+          if (event.type === "session.execution.started") router.lanes.turnStarted(sessionID)
+          else if (event.type.startsWith("session.execution.")) router.lanes.turnEnded(sessionID)
+          else if (event.type === "session.deleted") router.forget(sessionID)
 
           switch (event.type) {
             case "session.deleted":
@@ -705,6 +742,8 @@ export const definition = {
               break
             case "session.tool.called": {
               const name = (typeof data.id === "string" && toolNames.get(data.id)) || "unknown"
+              // Waiting for the user's answer is idle time: slot 0 may be handed over.
+              if (name === "question") router.lanes.turnEnded(sessionID)
               const trigger = guardFor(toolGuards, sessionID, toolRepeat).record(name, data.input)
               if (trigger) {
                 logTool(trigger, sessionID)
@@ -762,6 +801,15 @@ export const definition = {
       warmTimers.clear()
     }
   },
+}
+
+/** /proc shows resolved folders, so a project opened through a symlink must be resolved too. */
+function realPath(path: string): string {
+  try {
+    return path ? realpathSync(path) : path
+  } catch {
+    return path
+  }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

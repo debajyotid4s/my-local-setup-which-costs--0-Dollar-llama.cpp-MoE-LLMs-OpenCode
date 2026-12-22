@@ -530,3 +530,48 @@ Risks: the warm-up goes through `session.generate`, which skips the `context` ho
 context-anchor rewrites is not warmed (~1.3K tokens in the test; more with a larger summary). A notice still costs
 one small re-prefill of its own text. The prompt index assumes the history is append-only within a turn; if
 OpenCode ever rewrites mid-turn history, the index check (`role === "user"` at that index) falls back to the template.
+
+## ADR-029 — Two root sessions get separate lanes
+
+Context: on 2026-12-22 OpenCode auto-resumed an interrupted 167K-token session while the owner worked in another
+project. ADR-025 pins every root session to slot 0, so the two evicted each other on every step: 317 s of prefill for
+142 output tokens, and the other session waited 5.5 minutes for a 28 s step. `--cache-ram 1536` cannot hold a state
+that size. Serena also failed to connect: upstream negotiates the 2026-07-28 MCP revision, and OpenCode's `auto`
+handshake with it fails.
+
+Decision:
+- `root-lanes.ts` gives slot 0 one owner. While the owner is mid-turn, another root session runs on a side slot and
+  stays there. An idle owner gives slot 0 up. A side session moves to slot 0 only at a turn start, after the owner has
+  been quiet for 10 minutes. An owner silent for 45 minutes counts as gone.
+- Both contexts must fit the unified pool (estimated at 3.5 bytes per token, 16K reserve); otherwise the second
+  session queues on slot 0 as before.
+- `/btw` follows its session's lane and never takes slot 0 from another session.
+- The registry lives on `globalThis`, because OpenCode loads one plugin instance per project directory.
+- The plugin now subscribes to `session.execution.interrupted` (Esc releases the lane) and to
+  `session.compaction.ended`, which had a handler but no subscription.
+- Serena is pinned to `"protocol": "legacy"`.
+
+Risks: with two slots, a subagent or title still evicts the second session on slot 1. Separate OpenCode processes
+(`run --standalone`) do not share the registry. `wakeupdas stop` saves only slot 0.
+
+## ADR-030 — Slot 0 is leased to the first open project
+
+Context: ADR-029 gave slot 0 to whichever root session sent the first request. After a restart that was a session
+OpenCode had resumed by itself, in a project the owner did not have open, while their real work ran on slot 1.
+
+Decision (owner's rule; replaces ADR-029's owner selection, the rest of ADR-029 stands):
+- The lease belongs to a project directory. The first open project used after llama-server starts gets it. While it is busy it
+  keeps it. When it is idle (turn over, or waiting on a `question`), the next open project to start a turn takes over;
+  if none asks, nothing changes. Closing the project or restarting llama-server also ends the lease.
+- Open means an `opencode` client process, not `opencode serve`, runs in the project folder (`project-presence.ts`
+  scans `/proc`, cached 2 s). A closed project cannot take the lease with an auto-resumed session.
+- OpenCode resumes every unfinished session at service start and has no setting against it. `resume-guard.ts` stops a
+  root session whose project is closed and that got no prompt since the service started, before it reaches the model.
+  `ADAPTIVE_REASONING_RESUME_CLOSED=1` turns the guard off.
+- An open project whose session was auto-resumed holds the lease only until a user prompt arrives in another project.
+- A session changes lane only at a turn start, because the move costs one full prefill.
+- Where presence cannot be read, a lease ends after 10 quiet minutes.
+- Inside the leased project sessions follow the same busy/idle rule, without ADR-029's 10-minute wait.
+
+Risks: alternating prompts between two open projects hands slot 0 back and forth, one full prefill each time. The
+lease lives in the OpenCode service, so restarting the service also starts over.

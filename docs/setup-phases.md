@@ -120,3 +120,11 @@ download script, `opencode.json` limits, 3 MiB guard, docs. Not yet verified on 
 - [x] warm-up after a turn and after compaction (live; the summary message itself is not warmed, see ADR-028)
 - [x] `deploy --fresh` idempotent (second run: 0 written), `init` excludes `.serena/` (unit tests)
 - [ ] the same at real scale: compaction at 229,376 tokens in a daily session
+
+## Slot 0 lease and closed projects (2026-12-22, ADR-029, ADR-030)
+
+- [x] two running sessions on separate slots: next step reads 629 and ~1,060 new tokens, not 167K (live)
+- [x] an auto-resumed session of a closed project is stopped before the model; the open one resumes on slot 0 (private `opencode serve --service`, dummy model)
+- [x] serena connects with `"protocol": "legacy"` (live)
+- [ ] an idle project hands slot 0 to the next open project (unit-tested only)
+- [ ] closing a project releases slot 0 (unit-tested only)

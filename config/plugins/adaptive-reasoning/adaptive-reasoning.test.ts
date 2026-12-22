@@ -20,10 +20,14 @@ globalThis.fetch = (async (input: any, init?: any) => {
 type Handler = (event: any) => void | Promise<void>
 
 function harness() {
+  // The root-lane registry is process-wide; start each test with a fresh one.
+  delete (globalThis as any)[Symbol.for("qwen-v100.root-lanes.v2")]
+  delete (globalThis as any)[Symbol.for("qwen-v100.prompted-sessions")]
   const handlers: Record<string, Handler> = {}
   const queue: any[] = []
   let wake: (() => void) | undefined
   const ctx = {
+    presence: async () => ({ open: () => undefined }),
     session: {
       hook: async (name: string, callback: Handler) => {
         handlers[name] = callback
@@ -800,6 +804,71 @@ test("a mid-turn user notice does not strip the turn's own reasoning (slot 0 pre
     assert.equal(later.chat_template_kwargs.preserve_thinking, true)
     assert.equal(later.messages[1].reasoning_content, undefined, "past turn still stripped")
     assert.equal(later.messages[3].reasoning_content, "this turn's plan", "current turn kept across the notice")
+  } finally {
+    cleanup()
+  }
+})
+
+test("the user's open project gets slot 0; an auto-resumed closed one does not", async () => {
+  const mine = harness()
+  const old = harness()
+  const presence = async () => ({ open: (p: string) => p === "/mine" })
+  Object.assign(mine.ctx, { presence, location: { directory: "/mine" } })
+  Object.assign(old.ctx, { presence, location: { directory: "/old" } })
+  const originalFetch = globalThis.fetch
+  globalThis.fetch = (async () => new Response(JSON.stringify({ total_slots: 2 }), { status: 200 })) as typeof fetch
+  const cleanups = [await definition.setup(mine.ctx), await definition.setup(old.ctx)]
+  const slot = async (h: typeof mine, sessionID: string) => {
+    const event = { sessionID, model: MODEL, kind: "primary", request: request() }
+    await h.handlers["http.request"](event)
+    return ((await event.request.json()) as any).id_slot
+  }
+  try {
+    assert.equal(await slot(old, "resumed"), 1, "resumed first, but nobody has it open")
+    await mine.handlers.prompt({ sessionID: "work", prompt: { text: "fix the failing test" } })
+    assert.equal(await slot(mine, "work"), 0)
+    assert.equal(await slot(old, "resumed"), 1)
+    mine.emit({ type: "session.execution.interrupted", data: { sessionID: "work" } })
+    await new Promise((resolve) => setTimeout(resolve, 20))
+    assert.equal(await slot(mine, "next"), 0, "an interrupted session makes way inside its project")
+  } finally {
+    globalThis.fetch = originalFetch
+    for (const cleanup of cleanups) cleanup()
+  }
+})
+
+test("a session of a closed project that resumed by itself is stopped, until it is prompted", async () => {
+  const { ctx, handlers } = harness()
+  const stopped: string[] = []
+  Object.assign(ctx, { presence: async () => ({ open: (p: string) => p === "/mine" }), location: { directory: "/old" } })
+  Object.assign(ctx.session, {
+    interrupt: async ({ sessionID }: { sessionID: string }) => { stopped.push(sessionID) },
+    get: async ({ sessionID }: { sessionID: string }) => ({ parentID: sessionID === "child" ? "p" : undefined }),
+  })
+  const cleanup = await definition.setup(ctx)
+  const send = (sessionID: string) =>
+    handlers["http.request"]({ sessionID, model: MODEL, kind: "primary", request: request() })
+  try {
+    await assert.rejects(async () => send("resumed"), /not open/)
+    assert.deepEqual(stopped, ["resumed"])
+    await send("child")
+    await handlers.prompt({ sessionID: "resumed", prompt: { text: "continue the work" } })
+    await send("resumed")
+    assert.deepEqual(stopped, ["resumed"])
+  } finally {
+    cleanup()
+  }
+})
+
+test("an open project resumes by itself as usual", async () => {
+  const { ctx, handlers } = harness()
+  let stopped = 0
+  Object.assign(ctx, { presence: async () => ({ open: () => true }), location: { directory: "/mine" } })
+  Object.assign(ctx.session, { interrupt: async () => { stopped++ } })
+  const cleanup = await definition.setup(ctx)
+  try {
+    await handlers["http.request"]({ sessionID: "w", model: MODEL, kind: "primary", request: request() })
+    assert.equal(stopped, 0)
   } finally {
     cleanup()
   }

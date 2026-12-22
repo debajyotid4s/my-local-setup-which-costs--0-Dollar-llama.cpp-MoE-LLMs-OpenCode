@@ -62,4 +62,5 @@ twice with the same input also produces a synthetic "change approach" message. E
 Agents: built-in Build, Plan, Explore; a global read-only Researcher (`config/agents/researcher.md`); one
 custom read-only Reviewer per project. Two lanes by default (ADR-025): slot 0 holds the main session and the
 adaptive-reasoning slot router pins subagents, titles and `generate` calls to slot 1, so delegation does not
-evict the main cache. `deliberate` uses slots 1..N-1 and refuses on a single slot (ADR-013).
+evict the main cache. Slot 0 is leased to the first open project used; other projects' sessions go to slot 1 (ADR-030).
+`deliberate` uses slots 1..N-1 and refuses on a single slot (ADR-013).

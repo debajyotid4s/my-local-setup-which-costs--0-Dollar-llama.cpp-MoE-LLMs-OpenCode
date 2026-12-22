@@ -171,7 +171,11 @@ capped server-side by `LLM_REASONING_BUDGET=2048`.
 
 `LLM_PARALLEL=2` (the default) gives one `--kv-unified` pool of `LLM_CTX + LLM_SIDE_CTX` (256K + 128K), with each slot
 capped at `LLM_CTX` and `--no-cache-idle-slots`. Without that flag, idle-slot caching would clear the main slot.
-Keep one active main session at a time, because two TUIs share slot 0. `LLM_PARALLEL=1` returns to a single slot.
+Slot 0 belongs to the first open project you work in after the server starts (ADR-030). While it is busy, other
+projects run on slot 1. Once it is idle, waiting for your answer, or closed, the next open project you prompt takes
+slot 0; if none asks, nothing changes. Each handover costs one full re-read of the history. Work on slot 1 shares GPU
+speed, and a subagent or title there evicts it. Sessions of projects you do not have open are stopped when OpenCode
+tries to resume them after a restart; prompt them to continue. `LLM_PARALLEL=1` returns to a single slot.
 `LLM_PARALLEL=3+` adds side lanes for `deliberate` and `bench parallel`.
 
 `wakeupdas stop` saves slot 0 to `$LLM_SLOT_DIR/main.slot` when it holds at least `LLM_SLOT_MIN_TOKENS`, and `up`
@@ -284,7 +288,7 @@ tells you which layer fails.
 | `no kernel image is available` | Rebuild with the right `CMAKE_CUDA_ARCHITECTURES` |
 | CUDA OOM at load | Raise `LLM_NCMOE`; lower `LLM_CTX`, `LLM_UBATCH` or `LLM_MOE_CACHE_MIB` |
 | Low GPU utilisation | Expected: experts run on the CPU. Lower `LLM_NCMOE` if VRAM allows |
-| Every turn re-reads the history | Two main sessions share slot 0, or `HANDOFF.md` / `AGENTS.md` was edited mid-session |
+| Every turn re-reads the history | Two main sessions too big for the pool together (`pool too small to share` in the plugin log), subagents evicting another project's session on slot 1, or `HANDOFF.md` / `AGENTS.md` was edited mid-session |
 | First prompt takes minutes | A large @-attachment or a queued request is pre-filling; check `wakeupdas status -w` |
 | Request dies after ~5 min | `headerTimeout` and `chunkTimeout` must be `false` in the provider settings |
 | Tool calls arrive as text | `--jinja` must be on; re-download the GGUF |

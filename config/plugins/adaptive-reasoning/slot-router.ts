@@ -6,10 +6,11 @@
 // runs 2+ slots on one unified KV pool, and this router pins each request with
 // `id_slot`:
 //
-//   root session, primary or compaction   -> slot 0 (the main lane)
+//   root session, primary or compaction   -> slot 0 for the project that holds the lease,
+//                                             else a side slot (root-lanes.ts)
 //   subagent session (has a parentID)      -> a side slot 1..N-1, sticky per session
 //   title requests                         -> a side slot, sticky per kind
-//   generate (/btw, goal judge) on a root  -> slot 0 when it is idle, else a side slot
+//   generate (/btw, goal judge) on a root  -> its own lane: slot 0 when idle, else a side slot
 //   generate on a subagent session         -> that subagent's side slot
 //
 // `generate` replays the session's own system, tools and history and appends one
@@ -23,6 +24,9 @@
 // With a single slot (or when /props cannot be read) nothing is pinned, which is
 // exactly the old behaviour.
 
+import { type Presence, UNKNOWN_PRESENCE } from "./project-presence.ts"
+import { DEFAULT_POOL_TOKENS, RootLanes } from "./root-lanes.ts"
+
 export type RequestKind = "primary" | "compaction" | "title" | "generate"
 
 export interface SlotRouterOptions {
@@ -35,6 +39,12 @@ export interface SlotRouterOptions {
   slotBusy?(origin: string, slot: number): Promise<boolean>
   /** How long a /props answer is trusted. A server restart can change the slot count. */
   slotsTtlMs?: number
+  /** Root-session lanes; pass the process-wide registry so plugin instances agree. */
+  lanes?: RootLanes
+  /** Which projects have a client open. Default: unknown. */
+  presence?(): Promise<Presence>
+  /** Unified KV pool size, LLM_CTX + LLM_SIDE_CTX. */
+  poolTokens?: number
 }
 
 export interface SlotDecision {
@@ -47,6 +57,7 @@ export class SlotRouter {
   private readonly opts: SlotRouterOptions
   private readonly now: () => number
   private readonly ttl: number
+  readonly lanes: RootLanes
   private readonly slotCounts = new Map<string, { n: number; at: number }>()
   private readonly children = new Map<string, boolean>()
   private readonly sticky = new Map<string, number>()
@@ -56,10 +67,19 @@ export class SlotRouter {
     this.opts = opts
     this.now = opts.now ?? Date.now
     this.ttl = opts.slotsTtlMs ?? 30_000
+    this.lanes = opts.lanes ?? new RootLanes()
   }
 
   /** The slot to pin, or undefined to leave the choice to llama.cpp. */
-  async route(input: { origin: string; sessionID: string; kind: RequestKind }): Promise<SlotDecision | undefined> {
+  async route(input: {
+    origin: string
+    sessionID: string
+    kind: RequestKind
+    /** Project directory of the session. */
+    project?: string
+    /** Estimated prompt size, for the shared-pool check. */
+    tokens?: number
+  }): Promise<SlotDecision | undefined> {
     const n = await this.slots(input.origin)
     if (n <= 1) return undefined
 
@@ -69,16 +89,45 @@ export class SlotRouter {
     if (await this.isChild(input.sessionID)) {
       return { slot: this.side(`session:${input.sessionID}`, n), lane: "side", reason: `subagent ${input.kind}` }
     }
-    if (input.kind === "generate" && (await this.mainBusy(input.origin))) {
-      return { slot: this.side("kind:generate", n), lane: "side", reason: "generate (main lane busy)" }
+    if (input.kind === "generate") {
+      const own = this.lanes.sideSlot(input.sessionID, n)
+      if (own !== undefined) return { slot: own, lane: "side", reason: "generate (own side lane)" }
+      // Slot 0 may be idle between two steps of another session: never evict it.
+      if (this.lanes.reservedFrom(input.sessionID, input.project ?? "") || (await this.mainBusy(input.origin))) {
+        return { slot: this.side("kind:generate", n), lane: "side", reason: "generate (main lane busy)" }
+      }
+      this.lastUse.set(0, this.now())
+      return { slot: 0, lane: "main", reason: "root generate" }
     }
-    this.lastUse.set(0, this.now())
-    return { slot: 0, lane: "main", reason: `root ${input.kind}` }
+    const presence = await this.presence()
+    const placed = this.lanes.place({
+      sessionID: input.sessionID,
+      project: input.project ?? "",
+      presence,
+      slots: n,
+      now: this.now(),
+      tokens: input.tokens ?? 0,
+      poolTokens: this.opts.poolTokens ?? DEFAULT_POOL_TOKENS,
+      pickSide: () => this.side(`session:${input.sessionID}`, n),
+    })
+    this.lastUse.set(placed.slot, this.now())
+    return { slot: placed.slot, lane: placed.slot === 0 ? "main" : "side", reason: `${placed.reason} ${input.kind}` }
+  }
+
+  /** A user prompt arrived: its project may take the slot 0 lease. */
+  async touch(sessionID: string, project: string): Promise<void> {
+    if (await this.isChild(sessionID)) return
+    this.lanes.touch(project, this.now(), await this.presence())
+  }
+
+  async presence(): Promise<Presence> {
+    return (await this.opts.presence?.().catch(() => undefined)) ?? UNKNOWN_PRESENCE
   }
 
   /** Forget a session (deleted, or its subagent finished). */
   forget(sessionID: string): void {
     this.children.delete(sessionID)
+    this.lanes.forget(sessionID)
     this.sticky.delete(`session:${sessionID}`)
   }
 
@@ -106,7 +155,7 @@ export class SlotRouter {
     return n
   }
 
-  private async isChild(sessionID: string): Promise<boolean> {
+  async isChild(sessionID: string): Promise<boolean> {
     const known = this.children.get(sessionID)
     if (known !== undefined) return known
     let child = false

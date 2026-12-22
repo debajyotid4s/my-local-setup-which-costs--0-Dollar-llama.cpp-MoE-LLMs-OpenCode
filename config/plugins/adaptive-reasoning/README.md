@@ -92,6 +92,8 @@ outlive the turn that needed them.
 | `ADAPTIVE_REASONING_TOOL_REPEAT` | `3` | identical consecutive calls that escalate to L1 and are logged |
 | `ADAPTIVE_REASONING_DISABLE` | unset | `1` loads the plugin but registers nothing |
 | `ADAPTIVE_REASONING_MAX_REQUEST_BYTES` | `3145728` | reject primary/compaction requests above this size (3 MiB) |
+| `ADAPTIVE_REASONING_RESUME_CLOSED` | unset | `1` = let OpenCode auto-resume sessions of projects that are not open |
+| `ADAPTIVE_REASONING_POOL_TOKENS` | `393216` | unified KV pool; two root sessions share it only while both fit |
 | `ADAPTIVE_REASONING_ABORT_GRACE_MS` | `15000` | wait for slot release after an abort before warning; `0` = off |
 | `ADAPTIVE_REASONING_ABORT_RESTART_CMD` | unset | shell command for a stuck single-slot server |
 | `ADAPTIVE_REASONING_LOG` | `~/.local/share/opencode/adaptive-reasoning.log` | decision log |
